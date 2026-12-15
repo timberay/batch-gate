@@ -915,7 +915,14 @@ COMMIT;")
 
         # 0. Auto-expire stale RUNNING jobs (no activity for 2x timeout duration)
         STALE_LIMIT=$((${JOB_TIMEOUT_SEC:-36000} * 2))
-        STALE_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE j.status IN ('RUNNING', 'ORPHANED') AND j.start_time < datetime('now', 'localtime', '-${STALE_LIMIT} seconds');") ||
+        IS_STALE="status IN ('RUNNING', 'ORPHANED') AND start_time < datetime('now', 'localtime', '-${STALE_LIMIT} seconds')"
+        # Rows whose id the shell does not accept are expired inside the
+        # database, without a signal. Only their number is returned.
+        EXPIRED=$("$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id NOT BETWEEN 1 AND $MAX_ID AND $IS_STALE; SELECT changes();")
+        if valid_id "$EXPIRED"; then
+            log "[Error] Expired $EXPIRED stale job(s) with an invalid id, without kill."
+        fi
+        STALE_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE $IS_STALE;") ||
             log "[Error] Failed to look up stale jobs."
         if [ -n "$STALE_JOBS" ]; then
             while IFS='|' read -r JID JPID JSTART JCNAME; do

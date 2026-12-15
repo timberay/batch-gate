@@ -132,6 +132,7 @@ START2=$(cut -d' ' -f22 "/proc/$VICTIM2/stat")
 
 # Service 2 has a name that would read as one more row: "20|VICTIM1|START1|forged".
 # Jobs 31 and 41 have a pid that would push VICTIM2 and START2 into the next columns.
+# Jobs -5, -6 and 1234567890123456 have an id that the shell does not accept.
 "$DB_QUERY" "INSERT INTO services (id, container_name) VALUES
     (1, 'svc-good'), (2, 'x' || char(10) || '20|$VICTIM1|$START1|forged'), (3, 'svc-text');
 INSERT INTO jobs (id, service_id, status, pid, pid_starttime, start_time) VALUES
@@ -144,15 +145,19 @@ INSERT INTO jobs (id, service_id, status, pid, pid_starttime, start_time) VALUES
     (40, 2, 'ORPHANED', 99999, 1, datetime('now','localtime','-3 hours')),
     (41, 3, 'ORPHANED', '$VICTIM2|$START2|forged', 1, datetime('now','localtime','-3 hours')),
     (42, 3, 'ORPHANED', $VICTIM2, 1.5, datetime('now','localtime','-3 hours')),
-    (43, 1, 'ORPHANED', NULL, NULL, datetime('now','localtime','-3 hours'));"
+    (43, 1, 'ORPHANED', NULL, NULL, datetime('now','localtime','-3 hours')),
+    (-5, 1, 'RUNNING', $VICTIM1, $START1, datetime('now','localtime','-3 hours')),
+    (-6, 1, 'ORPHANED', NULL, NULL, datetime('now','localtime')),
+    (1234567890123456, 1, 'ORPHANED', $VICTIM1, $START1, datetime('now','localtime','-3 hours'));"
 
 # An empty window (start = end) keeps the main loop from starting jobs.
 OUT="$TMPDIR/damaged.log"
 START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 JOB_TIMEOUT_SEC=3600 KILL_GRACE_SEC=0 \
     "$PROJECT_ROOT/bin/scheduler.sh" > "$OUT" 2>&1 &
 SCHED_PID=$!
+# Three iterations show whether an expired row is reported again.
 for ((i = 0; i < 30; i++)); do
-    grep -q 'Outside working hours' "$OUT" && break
+    [ "$(grep -c 'Outside working hours' "$OUT")" -ge 3 ] && break
     sleep 1
 done
 kill -TERM "$SCHED_PID"
@@ -165,6 +170,10 @@ assert_eq "running rows end as ORPHANED" "30 31 32 33 34" \
     "$("$DB_QUERY" "SELECT group_concat(id, ' ') FROM jobs WHERE id BETWEEN 30 AND 39 AND status='ORPHANED';")"
 assert_eq "expired rows end as TIMEOUT" "40 41 42 43" \
     "$("$DB_QUERY" "SELECT group_concat(id, ' ') FROM jobs WHERE id BETWEEN 40 AND 49 AND status='TIMEOUT';")"
+assert_eq "only expired rows with an invalid id end as TIMEOUT" "-6|ORPHANED -5|TIMEOUT 1234567890123456|TIMEOUT" \
+    "$("$DB_QUERY" "SELECT id, status FROM jobs WHERE id < 1 OR id > 100 ORDER BY id;" | paste -sd' ')"
+assert_eq "they are reported once, by number of rows" "1 0" \
+    "$(grep -c 'Expired 2 stale job(s) with an invalid id' "$OUT") $(grep -c 'Skipping a stale job' "$OUT")"
 assert_eq "damaged rows are reported by id, unrecorded values are not" "30 31 32 33 40 41 42" \
     "$(grep -oP '\[Error\] Job id=\K[0-9]+(?= has an invalid)' "$OUT" | sort -n | paste -sd' ')"
 assert_eq "no raw value of a damaged row is logged" "0" "$(grep -cE 'forged|99999\|' "$OUT")"
