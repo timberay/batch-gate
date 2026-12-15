@@ -26,8 +26,12 @@ check_common_sh() {
         -o -type d ! -perm /022 -printf D \
         -o -type d -perm -1000 -printf S \
         -o -printf X \))"
+    if [ "${#kinds}" -ne "${#paths[@]}" ]; then
+        printf '[Error] Refusing to start: %q or a directory above it cannot be looked up. See "File Permissions" in README.md.\n' "$1" >&2
+        return 1
+    fi
     kinds="${kinds//PS/PP}"
-    [[ "$kinds" =~ ^F[PD]+$ ]] && [ "${#kinds}" -eq "${#paths[@]}" ] && return 0
+    [[ "$kinds" =~ ^F[PD]+$ ]] && return 0
     kinds="${kinds%%[XS]*}"
     printf '[Error] Refusing to start: %q must be owned by you or root, not be a symbolic link and not be writable by group or others. See "File Permissions" in README.md.\n' "${paths[${#kinds}]:-$1}" >&2
     return 1

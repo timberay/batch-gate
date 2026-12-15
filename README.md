@@ -332,7 +332,8 @@ You can also run a single game:
 
 Scripts now refuse to run from a project that other accounts can write to, and `.env` is
 no longer executed. Before restarting, follow [File Permissions](#file-permissions) and
-check `.env` for variables or commands.
+check `.env` for variables or commands. Lines such as `export KEY=VALUE` are now refused
+too, so remove the `export`.
 
 When upgrading from a pre-(PID, starttime) version, any jobs left in the
 RUNNING state by the old scheduler will lack a recorded `pid_starttime`

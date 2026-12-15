@@ -156,7 +156,10 @@ load_env() {
     local -a lines=()
     local number key value unknown=""
 
-    mapfile -t lines < "$env_file" || return 1
+    if ! { mapfile -t lines < "$env_file"; } 2>/dev/null; then
+        printf '[Error] Refusing to start: %q cannot be read by this account. See "File Permissions" in README.md.\n' "$env_file" >&2
+        return 1
+    fi
     for number in "${!lines[@]}"; do
         [[ "${lines[number]}" =~ $blank ]] && continue
         if [[ ! "${lines[number]}" =~ $assignment ]]; then

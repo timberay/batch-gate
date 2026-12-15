@@ -154,7 +154,7 @@ done
 exit 1
 FIND
     chmod +x "$FAKE_BIN/find"
-    refused "find cannot look up ${1:-project root}" "Refusing to start"
+    refused "find cannot look up ${1:-project root}" "Refusing to start: $INSTALL/bin/common.sh or a directory above it cannot be looked up"
     assert_eq "find cannot look up ${1:-project root}: common.sh did not run" "no" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
     rm -f "$TMPDIR/common_was_run" "$FAKE_BIN/find"
     ln -s /usr/bin/find "$FAKE_BIN/find"
@@ -162,6 +162,14 @@ FIND
 check_find /bin/common.sh
 check_find /bin
 check_find ""
+# Started through a link in another directory, where there is no common.sh.
+fresh_install
+mkdir -p "$TMPDIR/links/bin"
+ln -s "$INSTALL"/bin/{scheduler,monitor,db_query,migrate_db}.sh "$TMPDIR/links/bin/"
+ROOT="$TMPDIR/links"
+refused "script started through a link elsewhere" "Refusing to start: $ROOT/bin/common.sh or a directory above it cannot be looked up"
+assert_eq "script started through a link elsewhere: / is not blamed" "0" "$(grep -c "Refusing to start: / " "$ERR")"
+ROOT="$INSTALL"
 
 echo "=== 4. Symbolic links ==="
 check_link() { # PATH: replace it with a link to the real thing
@@ -187,6 +195,9 @@ ROOT="$INSTALL"
 echo "=== 5. Wrong type ==="
 fresh_install; rm "$INSTALL/.env"; mkdir "$INSTALL/.env"
 refused ".env is a directory" "not a regular file"
+fresh_install; chmod 000 "$INSTALL/.env"
+refused ".env is not readable" "Refusing to start: $INSTALL/.env cannot be read.*README.md"
+assert_eq ".env is not readable: no raw bash error" "0" "$(grep -c "line [0-9]" "$ERR")"
 fresh_install; rmdir "$INSTALL/logs"; touch "$INSTALL/logs"
 refused "LOG_DIR is a file" "not a directory"
 
