@@ -8,6 +8,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
+pin_resource_readings
 
 echo "[Test] PID-reuse defense in recovery and stale-expire paths..."
 
@@ -17,7 +18,7 @@ export LOG_DIR="$PROJECT_ROOT/logs/test"
 export CHECK_INTERVAL=2
 export START_TIME=00:00
 export END_TIME=23:59
-export RESOURCE_THRESHOLD=200
+export RESOURCE_THRESHOLD=100
 # Force the stale window to fire fast: 0.0001 seconds means anything older
 # than ~0 seconds is stale. JOB_TIMEOUT_SEC is multiplied by 2 in the code,
 # but we bypass that by directly setting jobs with a past start_time.

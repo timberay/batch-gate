@@ -7,6 +7,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
+pin_resource_readings
 
 echo "[Test] Single-instance lock..."
 
@@ -16,7 +17,7 @@ export LOG_DIR="$PROJECT_ROOT/logs/test"
 export CHECK_INTERVAL=2
 export START_TIME=00:00
 export END_TIME=23:59
-export RESOURCE_THRESHOLD=200
+export RESOURCE_THRESHOLD=100
 mkdir -p "$LOG_DIR"
 
 LOCK_FILE="${TEST_DB}.lock"

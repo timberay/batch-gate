@@ -39,6 +39,7 @@ COMMON_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 check_common_sh "$COMMON_SH" || exit 1
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
+validate_settings || exit 1
 
 # Ensure iostat (from sysstat package) is available; install if missing.
 # Returns 0 if iostat is present at exit, non-zero on install failure.

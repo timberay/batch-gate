@@ -40,6 +40,11 @@ assert_pass "validate_integer '0'" "Valid integer '0'"
 assert_fail "validate_integer 'abc'" "Invalid integer 'abc'"
 assert_fail "validate_integer '12.3'" "Invalid integer '12.3'"
 assert_fail "validate_integer '1; DROP TABLE'" "SQL attempt in integer"
+assert_fail "validate_integer '010'" "Leading zero, which bash arithmetic reads as octal"
+assert_pass "validate_integer 100 0 100" "Integer at the end of its range"
+assert_fail "validate_integer 101 0 100" "Integer above its range"
+assert_fail "validate_integer 0 1 100" "Integer below its range"
+assert_fail "validate_integer 99999999999999999999" "Integer too long for bash arithmetic"
 
 # 2. validate_name
 assert_pass "validate_name 'container-1'" "Valid name 'container-1'"
@@ -93,6 +98,69 @@ for line in "LOG_DIR=\$(touch $MARK)" "LOG_DIR=\`touch $MARK\`" "LOG_DIR=\"\$(to
     assert_eq "refused with the line number, without the value" "1 0" "$(grep -c 'line 2' "$ERR") $(grep -cE 'touch|HOME' "$ERR")"
 done
 assert_eq "no command in .env was executed" "no" "$([ -e "$MARK" ] && echo yes || echo no)"
+rm -f "$PROJECT_ROOT/.env"
+
+# 4. Setting values are checked before use
+echo "[Test] Setting Values..."
+# check_setting KEY VALUE: run the check in a new shell (stderr goes to $ERR).
+check_setting() {
+    env "$1=$2" bash -c 'source "$1/bin/common.sh" && validate_settings' _ "$PROJECT_ROOT" 2>"$ERR"
+}
+# expect_setting KEY accepted|refused VALUE...
+expect_setting() {
+    local key="$1" expected="$2" value actual
+    shift 2
+    for value; do
+        actual="accepted"
+        check_setting "$key" "$value" || actual="refused"
+        # A refusal must come from the check and name the setting.
+        [ "$actual" = "refused" ] && ! grep -q "Refusing to start: $key " "$ERR" && actual="failed otherwise"
+        assert_eq "$expected: $key=$(printf '%q' "$value")" "$expected" "$actual"
+    done
+}
+
+for key in START_TIME END_TIME; do
+    expect_setting "$key" accepted 00:00 08:09 23:59 ""
+    expect_setting "$key" refused 9:00 09:0 24:00 12:60 0900 now "12:00; id" $'12:00\n'
+done
+for key in RESOURCE_THRESHOLD IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD; do
+    expect_setting "$key" accepted 0 100
+    expect_setting "$key" refused 101 -1 070 70%
+done
+for key in CHECK_INTERVAL JOB_TIMEOUT_SEC; do
+    expect_setting "$key" accepted 1 999999999
+    expect_setting "$key" refused 0 -1 010 0.5 1h 1000000000
+done
+for key in JOB_IDLE_TIMEOUT KILL_GRACE_SEC MAX_CONCURRENT_JOBS LOG_RETENTION_DAYS \
+    RUN_RETENTION_MIN RUN_RETENTION_DAYS MANUAL_JOB_RETENTION_DAYS; do
+    expect_setting "$key" accepted 0 1 ""
+    expect_setting "$key" refused -1 08 garbage
+done
+expect_setting MAX_CONCURRENT_JOBS refused " " +1 0x3 "a[\$(touch $MARK)]" $'3\n4' 99999999999999999999
+expect_setting MAX_BANDWIDTH accepted 0 12500000 999999999999
+expect_setting MAX_BANDWIDTH refused -1 100M 1000000000000
+for key in DISK_DEVICE NET_INTERFACE; do
+    expect_setting "$key" accepted sda nvme0n1 dm-0 eth0.100 ""
+    expect_setting "$key" refused -x /dev/sda ../sda "sda sdb" "eth0:1" "a|b" $'sda\n' 'a\b'
+done
+assert_eq "no value was evaluated" "no" "$([ -e "$MARK" ] && echo yes || echo no)"
+
+CHECK_INTERVAL=0 SWAP_THRESHOLD=200 check_setting END_TIME bad
+assert_eq "every wrong setting is reported at once" "3" "$(grep -c 'Refusing to start' "$ERR")"
+
+# Both users of the settings stop before installing or writing anything.
+rm -rf "$TMPDIR/fresh"
+for script in scheduler.sh monitor.sh; do
+    LOG_DIR="$TMPDIR/fresh/logs" DISK_DEVICE=-x bash "$PROJECT_ROOT/bin/$script" --status >/dev/null 2>&1
+    assert_eq "$script stops on a bad setting" "1" "$?"
+done
+assert_eq "nothing was created" "no" "$([ -e "$TMPDIR/fresh" ] && echo yes || echo no)"
+
+# A bad line added to .env must not break the queries of a scheduler that is already running.
+TEST_DB=$(setup_test_db) || exit 1
+export DB_PATH="$TEST_DB"
+echo 'DISK_DEVICE=-x' > "$PROJECT_ROOT/.env"
+assert_eq "db_query.sh does not depend on settings it does not use" "1" "$("$PROJECT_ROOT/bin/db_query.sh" 'SELECT 1;')"
 rm -f "$PROJECT_ROOT/.env"
 
 echo "------------------------------------------"

@@ -23,7 +23,7 @@ This is a Bash-based helper that organizes batch jobs for more than 70 service b
 - **Run-Once-Per-Service-Per-Session**: Each active service is indexed at most **once per working-window session**. The scheduler keys this decision off job history: a service that already reached `COMPLETED` since the window opened is excluded from further dispatch until the **next** window (e.g. the next night), so a finished service is never re-run the same day. A service that `FAILED` (or never finished) stays eligible and is **retried** in a follow-on run while the window is still open. When every active service has succeeded for the session, the loop goes idle until the next window instead of opening a fresh run. The session boundary is the most recent `START_TIME`; for a cross-midnight window (e.g. `18:00`→`06:00`) the post-midnight hours belong to the same session that opened the evening before. Because the gate reads from the DB rather than in-memory state, it survives a scheduler restart mid-window. A successful manual `--service` run inside the window also counts, so the auto loop does not redundantly re-index a service an operator already handled that night.
 - **Background Work**: It can start batch jobs in the background so it can do more than one thing at a time.
 - **Sequential Execution (--sequence)**: If you prefer to run only one task at a time, use the `--sequence` flag to wait for the current job to finish before starting the next one.
-- **Concurrency Cap (MAX_CONCURRENT_JOBS)**: It limits the number of jobs that can run at the same time (default 3). This stops the server from being overloaded when several jobs finish the light "download" stage together and suddenly all start the heavy "indexing" stage. Applies to both the scheduled loop and `--service` manual triggers, and is race-safe across both paths.
+- **Concurrency Cap (MAX_CONCURRENT_JOBS)**: It limits the number of jobs that can run at the same time (default 3). This stops the server from being overloaded when several jobs finish the light "download" stage together and suddenly all start the heavy "indexing" stage. Applies to both the scheduled loop and `--service` manual triggers, and is race-safe across both paths. `0` starts no new job on either path, while jobs that are already running are still tracked and finished.
 - **Duplicate-Dispatch Protection**: Both admission paths additionally refuse a new dispatch when the target service already has a `RUNNING` job row, even when the cap has slack. So `--service X` while the main loop is already indexing X fails cleanly with a `Service already running` diagnostic (exit 1) instead of spawning a second concurrent indexer against the same target. The same per-service guard is wired into the main-loop INSERT as belt-and-braces for recovery edge cases.
 - **Crash-Safe Per-Service Lock**: On top of the DB-level guard, the dispatched subshell holds an exclusive `flock` on `${DB_PATH}.svc.<container>.lock` via an inherited file descriptor. Because file locks live on the open-file-description and not on the parent process, an indexing subshell that outlives its parent scheduler (e.g. after a hard crash between INSERT and pid UPDATE) keeps the lock alive while it runs. A fresh scheduler that tries to re-dispatch the same service finds the lock taken, logs `Process check skip: external svc-lock held for <container>...`, and waits — so two indexing processes against the same target cannot run concurrently even when the DB row has already been swept to `ORPHANED` by recovery.
 - **Crash-Safe Recovery (PID + starttime identity)**: Every spawned job records both its PID and the process's `/proc/<pid>/stat` starttime. After a crash or restart, the scheduler verifies the recorded tuple still matches before resuming tracking. If the OS recycled the PID for an unrelated process, the row is marked ORPHANED without sending any signal. Plain PIDs are never trusted for kill or cleanup decisions.
@@ -202,7 +202,18 @@ If you want the helper to wait for each box to finish before starting the next o
 ```
 
 ### Changing the Rules
-You can change rules in the `.env` file. The helper reads this file every time it looks for a new task, so you don't need to restart it after a change.
+You can change rules in the `.env` file. The helper reads it once, when it starts, so a
+change applies after the next start. New values do not reach a helper that is already
+running, and stopping that helper also ends the jobs it is running. Keep every line a
+plain `KEY=VALUE` even so: a broken line makes the running helper's database calls fail.
+
+Every value is checked at the start. If one is wrong, `scheduler.sh` names it and exits
+with code 1 before it writes anything:
+- Times are 24-hour `HH:MM` with two digits each (`09:00`, not `9:00`).
+- Numbers are whole numbers without a sign, a unit or leading zeros. Percentages go from
+  0 to 100. `CHECK_INTERVAL` and `JOB_TIMEOUT_SEC` must be at least 1; the others may be 0.
+- `DISK_DEVICE` and `NET_INTERFACE` are plain names such as `sda` or `eth0`, not paths.
+- An empty value means the default.
 
 | Rule Name | What It Is | Default |
 |:---|:---|:---|
@@ -212,9 +223,9 @@ You can change rules in the `.env` file. The helper reads this file every time i
 | `END_TIME` | When work ends | `06:00` |
 | `RESOURCE_THRESHOLD` | How busy the computer can be (%) | `70` |
 | `CHECK_INTERVAL` | How long to wait between checks (seconds) | `300` |
-| `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; restart required after change) | `3` |
+| `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
-| `JOB_IDLE_TIMEOUT` | How long a job can be idle before timeout (seconds, 0=disabled) | `3600` |
+| `JOB_IDLE_TIMEOUT` | How long a job can be idle before timeout (seconds, 0=disabled) | `300` (`.env.example` sets `3600`) |
 | `LOG_RETENTION_DAYS` | How many days to keep old log files | `30` |
 | `RUN_RETENTION_MIN` | Minimum number of finished runs to keep | `90` |
 | `RUN_RETENTION_DAYS` | Minimum days of run history to keep. Effective retention is `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)` | `90` |
@@ -224,12 +235,12 @@ You can change rules in the `.env` file. The helper reads this file every time i
 | `SWAP_THRESHOLD` | Max allowed Swap usage (%) | `50` |
 | `INODE_THRESHOLD` | Max allowed Inode usage (%) | `90` |
 | `NET_INTERFACE` | Which internet pipe to watch | auto-detected (All) |
-| `MAX_BANDWIDTH` | Max speed of the internet | auto-detected |
+| `MAX_BANDWIDTH` | Max speed of the internet (bytes per second, 0 = auto-detect) | auto-detected |
 | `DISK_DEVICE` | Which disk to watch | auto-detected (All) |
 
 ```bash
 # Example: Change the limit to 80%
-# Edit .env file and change RESOURCE_THRESHOLD=80
+# Edit .env file and change RESOURCE_THRESHOLD=80, then restart the helper
 ```
 
 ## Running Tests
@@ -264,7 +275,7 @@ You can also run a single game:
 ./tests/test_async_concurrency.sh                # Check if many boxes can work at the same time
 ./tests/test_sequence_mode.sh                    # Check if the helper can run boxes one by one
 ./tests/test_concurrency_cap.sh                  # Check that MAX_CONCURRENT_JOBS caps running jobs in both loop and --service paths
-./tests/test_cap_slot_release.sh                 # Check cap slot-release granularity (freed slot allows exactly one new dispatch, not zero, not two)
+./tests/test_cap_slot_release.sh                 # Check cap slot-release granularity (freed slot allows exactly one new dispatch, not zero, not two), cap 0, the default cap, and refusal of invalid caps
 ./tests/test_idle_timeout.sh                     # Check if idle jobs (no CPU activity) are detected and stopped
 ./tests/test_sigterm_cleanup.sh                  # Check if the helper cleans up on shutdown signal
 ./tests/test_error_skip.sh                       # Check FAILED/TIMEOUT jobs are excluded from next-job retry pool within the current run
@@ -322,7 +333,7 @@ You can also run a single game:
 ./tests/test_kill_grace.sh                 # Check kill_process_tree starttime re-verification and KILL_GRACE_SEC env var
 
 # Code Quality
-./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.) and reads .env without executing it
+./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.) and wrong setting values, and reads .env without executing it
 ./tests/test_path_trust.sh          # Check every script refuses to run, and changes nothing, when another user could modify its files
 ./tests/test_local_keyword_fix.sh   # Check variable scoping (local keyword usage)
 ./tests/test_exec_redirect.sh       # Check stderr is not permanently redirected
@@ -335,6 +346,11 @@ no longer executed. Before restarting, follow [File Permissions](#file-permissio
 check `.env` for variables or commands. Lines such as `export KEY=VALUE` are now refused
 too, so remove the `export`.
 
+Setting values are now checked as described in [Changing the Rules](#changing-the-rules).
+Fix values that used to slip through, such as `9:00`, `0.5`, `010` or a threshold above
+100. `MAX_CONCURRENT_JOBS=0` used to fall back to 3 and now starts no new job; negative
+and non-numeric values used to fall back too and are now refused.
+
 When upgrading from a pre-(PID, starttime) version, any jobs left in the
 RUNNING state by the old scheduler will lack a recorded `pid_starttime`
 and **cannot be safely identity-verified** by the new code. On the next
@@ -344,10 +360,10 @@ PID alone could refer to a recycled, unrelated process.
 
 Recommended drain procedure before upgrading:
 
-1. Stop accepting new work outside the `START_TIME`–`END_TIME` window or
-   set `MAX_CONCURRENT_JOBS=0` and wait for in-flight jobs to finish.
+1. Wait until the running scheduler has finished its jobs for this window. Changing
+   `MAX_CONCURRENT_JOBS` in `.env` does not hold it back, and stopping it ends its jobs.
 2. Verify with `bin/scheduler.sh --status` that no RUNNING rows remain.
-3. Deploy the new code and start the scheduler.
+3. Stop the scheduler, deploy the new code and start it again.
 
 If you cannot drain (e.g. an unattended crash left RUNNING rows behind),
 the `[Migration]` warning will tell you how many rows were affected. If

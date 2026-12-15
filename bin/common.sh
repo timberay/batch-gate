@@ -225,10 +225,13 @@ export RUN_RETENTION_MIN RUN_RETENTION_DAYS MANUAL_JOB_RETENTION_DAYS
 
 # --- Input Validation Helpers ---
 
-# Validate if input is a positive integer
+# Validate if input is a whole number from MIN (default 0) to MAX
+# Args: VALUE [MIN [MAX]]
+# A leading zero is refused because bash arithmetic would read 010 as 8, and the
+# length is limited so that the comparison cannot overflow.
 validate_integer() {
-    local val="$1"
-    if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    local val="$1" min="${2:-0}" max="${3:-999999999}"
+    if [[ ! "$val" =~ ^(0|[1-9][0-9]{0,14})$ ]] || [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
         echo "[Error] Invalid integer input: '$val'" >&2
         return 1
     fi
@@ -244,4 +247,44 @@ validate_name() {
         return 1
     fi
     return 0
+}
+
+# Check every setting that has a value; an empty one gets its default where it
+# is used. Reports all wrong settings and returns non-zero if there is any.
+# Scripts that use these settings call this before anything else. It does not
+# run on "source": db_query.sh reads .env again for every query, so a bad edit
+# would break a scheduler that is already running.
+validate_settings() {
+    local key value min max need failed=0
+    for key in START_TIME END_TIME DISK_DEVICE NET_INTERFACE MAX_BANDWIDTH \
+        RESOURCE_THRESHOLD IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD \
+        CHECK_INTERVAL JOB_TIMEOUT_SEC JOB_IDLE_TIMEOUT KILL_GRACE_SEC MAX_CONCURRENT_JOBS \
+        LOG_RETENTION_DAYS RUN_RETENTION_MIN RUN_RETENTION_DAYS MANUAL_JOB_RETENTION_DAYS; do
+        value="${!key-}"
+        [ -z "$value" ] && continue
+        min=0
+        max=999999999
+        case "$key" in
+            START_TIME | END_TIME)
+                [[ "$value" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] && continue
+                need="a 24-hour time with two-digit hours and minutes, such as 09:00"
+                ;;
+            DISK_DEVICE | NET_INTERFACE)
+                [[ "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] && continue
+                need="a plain device name, such as sda or eth0"
+                ;;
+            *)
+                case "$key" in
+                    *_THRESHOLD) max=100 ;;
+                    CHECK_INTERVAL | JOB_TIMEOUT_SEC) min=1 ;;
+                    MAX_BANDWIDTH) max=999999999999 ;;
+                esac
+                validate_integer "$value" "$min" "$max" 2>/dev/null && continue
+                need="a whole number from $min to $max without leading zeros"
+                ;;
+        esac
+        printf '[Error] Refusing to start: %s must be %s, not %q. See "Changing the Rules" in README.md.\n' "$key" "$need" "$value" >&2
+        failed=1
+    done
+    return "$failed"
 }

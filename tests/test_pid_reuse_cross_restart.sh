@@ -34,6 +34,7 @@ set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
+pin_resource_readings
 # Source monitor.sh to expose get_pid_starttime / verify_pid_identity to the
 # test runner — same helpers the scheduler uses for identity checks.
 source "$PROJECT_ROOT/bin/monitor.sh" >/dev/null 2>&1
@@ -75,7 +76,7 @@ trap cleanup_all EXIT
 export START_TIME=00:00
 export END_TIME=23:59
 export CHECK_INTERVAL=1
-export RESOURCE_THRESHOLD=200
+export RESOURCE_THRESHOLD=100
 export MAX_CONCURRENT_JOBS=3
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1

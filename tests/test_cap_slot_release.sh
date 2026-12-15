@@ -34,8 +34,10 @@
 # Sub-cases:
 #   D2a — cap=3, 6 services. Pins (1)+(2)+(3) above.
 #   D2b — cap=1 sequential drain: max RUNNING always <= 1.
-#   D2c — invalid cap config (0 / non-numeric) falls back to 3.
-#         Verify max RUNNING <= 3 and the warning log is emitted.
+#   D2c — cap=0 starts nothing, automatic or manual, but a job recovered from
+#         an earlier scheduler is still tracked and reaped.
+#   D2d — without MAX_CONCURRENT_JOBS the cap is 3 on both paths.
+#   D2e — a negative or non-numeric cap refuses to start on both paths.
 
 set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
@@ -261,92 +263,125 @@ TEST_DB=""
 TMP_LOG=""
 
 # ---------------------------------------------------------------------------
-# D2c — Invalid cap falls back to 3.
+# D2c / D2d — cap 0 and the default cap.
 #
-# Two flavours: MAX_CONCURRENT_JOBS=0 (non-positive) and =garbage
-# (non-numeric). Both must:
-#   * Log the "[Warning] MAX_CONCURRENT_JOBS=... invalid ... Falling back to 3."
-#     line.
-#   * Behave as cap=3 (max RUNNING <= 3 over the window).
+# Live processes recorded as RUNNING stand in for jobs of an earlier scheduler;
+# the scheduler under test recovers them, so the slot count is known exactly.
 # ---------------------------------------------------------------------------
-run_d2c_subcase() {
-    local LABEL="$1"
-    local VAL="$2"
+HELD_PIDS=()
 
+# wait_until SECONDS COMMAND...: poll until COMMAND succeeds.
+wait_until() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        [ "$SECONDS" -ge "$deadline" ] && return 1
+        sleep 0.2
+    done
+}
+log_has() { grep -qF "$1" "$TMP_LOG"; }
+count_jobs() { $DB_QUERY "SELECT COUNT(*) FROM jobs j JOIN services s ON s.id=j.service_id WHERE $1;"; }
+held_reaped() { [ "$(count_jobs "j.status='RUNNING'")" = "0" ]; }
+
+# start_with_held LABEL N: N recovered jobs, one service waiting to run, main loop started.
+start_with_held() {
+    local label="$1" i pid
     TEST_DB=$(setup_test_db) || exit 1
     export DB_PATH="$TEST_DB"
-
-    # 5 services > 3 fallback cap, so cap is exercised.
-    for i in 1 2 3 4 5; do
-        $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('d2c-${LABEL}-svc${i}', 1, 1);"
+    "$PROJECT_ROOT/bin/migrate_db.sh" >/dev/null 2>&1
+    HELD_PIDS=()
+    for ((i = 1; i <= $2; i++)); do
+        sleep 300 &
+        pid=$!
+        HELD_PIDS+=("$pid")
+        $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('${label}-held${i}', 1, 0);
+                   INSERT INTO jobs (service_id, status, pid, pid_starttime, start_time)
+                   VALUES (last_insert_rowid(), 'RUNNING', $pid, $(awk '{print $22}' "/proc/$pid/stat"), datetime('now','localtime'));"
     done
-
-    export MAX_CONCURRENT_JOBS="$VAL"
-    TMP_LOG=$(mktemp "$TMPDIR/test_cap_slot_release_d2c_${LABEL}.XXXXXX.log")
-
-    timeout 25s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
+    $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('${label}-new', 1, 1);"
+    TMP_LOG=$(mktemp "$TMPDIR/test_cap_slot_release_${label}.XXXXXX.log")
+    timeout 90s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
     SCHED_PID=$!
+}
 
-    local MAX_RUN=0
-    local BREACH=0
-    for _ in $(seq 1 200); do
-        if ! kill -0 "$SCHED_PID" 2>/dev/null; then
-            break
-        fi
-        local CUR
-        CUR=$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE status='RUNNING';" 2>/dev/null)
-        [ -z "$CUR" ] && CUR=0
-        if [ "$CUR" -gt "$MAX_RUN" ]; then
-            MAX_RUN="$CUR"
-        fi
-        if [ "$CUR" -gt 3 ]; then
-            BREACH=1
-        fi
-        sleep 0.1
-    done
+# expect_manual_refused LABEL RUNNING/CAP
+expect_manual_refused() {
+    local out rc
+    out=$("$PROJECT_ROOT/bin/scheduler.sh" --service "$1-new" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 1 ] && [[ "$out" == *"Concurrency cap reached: $2 jobs already running"* ]]; then
+        pass "$1: --service refused at $2"
+    else
+        fail "$1: --service at $2 gave rc=$rc, output: $out"
+    fi
+}
 
+finish_held() {
     stop_sched
-
-    local COMP
-    COMP=$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE status='COMPLETED';")
-    echo "[Info D2c/$LABEL] MAX_CONCURRENT_JOBS='$VAL' max_running=$MAX_RUN completed=$COMP breach=$BREACH"
-
-    # 1. Warning log emitted.
-    if grep -q "MAX_CONCURRENT_JOBS=.* invalid" "$TMP_LOG" 2>/dev/null \
-       && grep -q "Falling back to 3" "$TMP_LOG" 2>/dev/null; then
-        pass "D2c/$LABEL: fallback warning logged"
-    else
-        fail "D2c/$LABEL: expected warning + fallback log not found"
-        echo "--- log tail ---"; tail -30 "$TMP_LOG"
-    fi
-
-    # 2. Cap effectively == 3 (max RUNNING never above 3).
-    if [ "$BREACH" -eq 0 ] && [ "$MAX_RUN" -le 3 ]; then
-        pass "D2c/$LABEL: max RUNNING=$MAX_RUN <= 3 (fallback enforced)"
-    else
-        fail "D2c/$LABEL: cap breach — max RUNNING=$MAX_RUN"
-    fi
-
-    # 3. Dispatch progresses (proves fallback isn't a degenerate cap=0 that
-    # would block all dispatch). At cap=3 with 5 services and ~6-9s per
-    # iteration the window covers at least 2 dispatches => >=2 COMPLETED.
-    if [ "$COMP" -ge 2 ]; then
-        pass "D2c/$LABEL: dispatch progressed ($COMP COMPLETED — fallback is not degenerate cap=0)"
-    else
-        fail "D2c/$LABEL: only $COMP COMPLETED — fallback may not be effective"
-    fi
-
     cleanup_test_db "$TEST_DB"
     rm -f "$TMP_LOG"
     TEST_DB=""
     TMP_LOG=""
 }
 
-echo "--- D2c: invalid MAX_CONCURRENT_JOBS=0 -> fallback to 3 ---"
-run_d2c_subcase "zero" "0"
+echo "--- D2c: cap=0 starts nothing but still reaps ---"
+export MAX_CONCURRENT_JOBS=0
+start_with_held d2c 1
+if wait_until 30 log_has "Concurrency cap reached: 1/0 jobs running"; then
+    pass "d2c: main loop holds the waiting service back at 1/0"
+else
+    fail "d2c: main loop never reported 1/0"
+    echo "--- log tail ---"; tail -20 "$TMP_LOG"
+fi
+kill "${HELD_PIDS[@]}"
+wait "${HELD_PIDS[@]}" 2>/dev/null
+if wait_until 30 held_reaped; then
+    pass "d2c: the recovered job was reaped when its process ended"
+else
+    fail "d2c: the recovered job is still RUNNING"
+fi
+if wait_until 30 log_has "Concurrency cap reached: 0/0 jobs running"; then
+    pass "d2c: main loop still starts nothing with no job running"
+else
+    fail "d2c: main loop never reported 0/0"
+    echo "--- log tail ---"; tail -20 "$TMP_LOG"
+fi
+expect_manual_refused d2c 0/0
+assert_eq "d2c: no job row for the waiting service" "0" "$(count_jobs "s.container_name='d2c-new'")"
+finish_held
 
-echo "--- D2c: invalid MAX_CONCURRENT_JOBS=garbage -> fallback to 3 ---"
-run_d2c_subcase "garbage" "garbage"
+echo "--- D2d: the default cap is 3 ---"
+unset MAX_CONCURRENT_JOBS
+start_with_held d2d 3
+if wait_until 30 log_has "Concurrency cap reached: 3/3 jobs running"; then
+    pass "d2d: main loop holds the waiting service back at 3/3"
+else
+    fail "d2d: main loop never reported 3/3"
+    echo "--- log tail ---"; tail -20 "$TMP_LOG"
+fi
+expect_manual_refused d2d 3/3
+assert_eq "d2d: no job row for the waiting service" "0" "$(count_jobs "s.container_name='d2d-new'")"
+finish_held
+
+# ---------------------------------------------------------------------------
+# D2e — a cap that is not a whole number refuses to start, before anything is
+# written.
+# ---------------------------------------------------------------------------
+echo "--- D2e: negative and non-numeric caps refuse to start ---"
+TEST_DB=$(setup_test_db) || exit 1
+export DB_PATH="$TEST_DB"
+$DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('d2e-new', 1, 1);"
+rm -f "$TEST_DB.lock"  # left by the schedulers above, which used the same DB path
+for VAL in -1 garbage; do
+    for ARGS in "" "--service d2e-new"; do
+        # shellcheck disable=SC2086  # ARGS is zero or two words
+        OUT=$(MAX_CONCURRENT_JOBS="$VAL" LOG_DIR="$TMPDIR/d2e-logs" timeout 20s "$PROJECT_ROOT/bin/scheduler.sh" $ARGS 2>&1)
+        assert_eq "D2e: scheduler.sh $ARGS with cap '$VAL' exits 1" "1" "$?"
+        assert_eq "D2e: the message names the setting" "1" "$(grep -c 'Refusing to start: MAX_CONCURRENT_JOBS' <<< "$OUT")"
+    done
+done
+assert_eq "D2e: no job row, log or lock file was written" "0 no no" \
+    "$($DB_QUERY "SELECT COUNT(*) FROM jobs;") $([ -e "$TMPDIR/d2e-logs" ] && echo yes || echo no) $([ -e "$TEST_DB.lock" ] && echo yes || echo no)"
 
 # ---------------------------------------------------------------------------
 # Summary

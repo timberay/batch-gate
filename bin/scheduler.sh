@@ -39,6 +39,7 @@ COMMON_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 check_common_sh "$COMMON_SH" || exit 1
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
+validate_settings || exit 1
 
 source "$PROJECT_ROOT/bin/monitor.sh"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
@@ -558,10 +559,8 @@ if [[ "$1" != "--no-run" ]]; then
 
         # Concurrency cap applies to manual trigger too — prevents bypassing the ceiling
         # that protects against indexing-phase thundering herd.
+        # 0 starts no new job.
         MANUAL_MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
-        if ! [[ "$MANUAL_MAX_CONCURRENT" =~ ^[1-9][0-9]*$ ]]; then
-            MANUAL_MAX_CONCURRENT=3
-        fi
 
         # Atomic INSERT-if-under-cap AND-not-already-running: race-safe against
         # main-loop scheduler AND against another concurrent --service trigger
@@ -902,11 +901,7 @@ COMMIT;")
         END=${END_TIME:-06:00}
         THRESHOLD=${RESOURCE_THRESHOLD:-70}
         INTERVAL=${CHECK_INTERVAL:-300}
-        MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
-        if ! [[ "$MAX_CONCURRENT" =~ ^[1-9][0-9]*$ ]]; then
-            log "[Warning] MAX_CONCURRENT_JOBS='$MAX_CONCURRENT' invalid (must be positive integer). Falling back to 3."
-            MAX_CONCURRENT=3
-        fi
+        MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}  # 0 starts no new job
 
         # 2. Check Time Range — also tracks run lifecycle transitions.
         if ! check_time_range "$START" "$END" > /dev/null; then
