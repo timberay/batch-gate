@@ -13,21 +13,15 @@ echo "[Test] Error Skip Test Started..."
 export START_TIME="00:00"
 export END_TIME="23:59"
 
-# These scenarios are about job selection, not the resource gate. Pin every
-# reading to idle in this test's private copy of monitor.sh so that real host
-# load cannot hold dispatch back.
-for fn in get_cpu_usage get_mem_usage get_disk_usage get_diskio_usage get_bandwidth_usage \
-    get_proc_usage get_cpu_load_average get_iowait get_swap_usage get_inode_usage; do
-    grep -q "^$fn() {" "$PROJECT_ROOT/bin/monitor.sh" || { echo "[Fail] $fn not found in monitor.sh"; exit 1; }
-    echo "$fn() { echo 0; }" >> "$PROJECT_ROOT/bin/monitor.sh"
-done
+pin_resource_readings
 
 # After the fixed observation time, allow up to 50s more for the expected job
-# to show up on a slow host.
-wait_for_job() { # $1 = service id, $2 = SQL list of accepted statuses
+# to complete on a slow host. Not just RUNNING: the kill that follows would turn
+# a running job into ORPHANED.
+wait_for_job() { # $1 = service id
     local deadline=$((SECONDS + 50))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        [ "$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$1 AND status IN ($2);" 2>/dev/null)" -ge 1 ] 2>/dev/null && return
+        [ "$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$1 AND status='COMPLETED';" 2>/dev/null)" -ge 1 ] 2>/dev/null && return
         sleep 1
     done
 }
@@ -66,7 +60,7 @@ export RESOURCE_THRESHOLD=100
 RAO_TEST_RUN="$TMPDIR/scenario1" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
-wait_for_job "$SVC_OK_ID" "'COMPLETED'"
+wait_for_job "$SVC_OK_ID"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 # Reap any orphaned dispatch wrappers (subshells with `trap '' SIGTERM`)
@@ -119,7 +113,7 @@ BASELINE_TO_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_TI
 RAO_TEST_RUN="$TMPDIR/scenario2" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
-wait_for_job "$SVC_OK2_ID" "'COMPLETED'"
+wait_for_job "$SVC_OK2_ID"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario2"
@@ -166,7 +160,7 @@ $DB_QUERY "INSERT INTO jobs (service_id, status, start_time, end_time, duration,
 RAO_TEST_RUN="$TMPDIR/scenario3" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
-wait_for_job "$SVC_OLD_ID" "'RUNNING','COMPLETED'"
+wait_for_job "$SVC_OLD_ID"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario3"

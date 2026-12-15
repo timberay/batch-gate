@@ -14,6 +14,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_ROOT/tests/test_helper.sh"
+pin_resource_readings
 source "$PROJECT_ROOT/bin/monitor.sh"  # for verify_pid_identity
 BIN_DIR="$PROJECT_ROOT/bin"
 

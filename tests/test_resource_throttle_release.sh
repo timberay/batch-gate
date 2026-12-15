@@ -216,6 +216,9 @@ echo "[Info] Phase 1: max run id after throttled window = $RUN_AFTER_P1"
 # ---------------------------------------------------------------------------
 echo "--- Phase 2: RESOURCE_THRESHOLD=100 -> dispatch must resume ---"
 
+# Phase 1 needs real readings (memory is never 0%); from here on the host must
+# count as recovered whatever its actual load is.
+pin_resource_readings
 TMP_LOG_P2=$(mktemp "$TMPDIR/test_resource_throttle_p2.XXXXXX.log")
 
 RESOURCE_THRESHOLD=100 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P2" 2>&1 &

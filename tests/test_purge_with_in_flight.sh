@@ -19,6 +19,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
+pin_resource_readings
 
 echo "=== Test: --purge-all refuses while live scheduler is running ==="
 

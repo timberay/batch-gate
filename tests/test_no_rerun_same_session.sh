@@ -22,6 +22,7 @@ set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
+pin_resource_readings
 
 echo "=== Test: completed cycle does not re-run in same session (E1) ==="
 

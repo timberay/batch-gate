@@ -5,6 +5,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_ROOT/tests/test_helper.sh"
+pin_resource_readings
 BIN_DIR="$PROJECT_ROOT/bin"
 
 pass() { echo "[Pass] $1"; ((PASS++)); }

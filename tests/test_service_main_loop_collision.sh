@@ -23,6 +23,7 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
+pin_resource_readings
 
 echo "[Test] --service vs main-loop collision guard..."
 

@@ -108,7 +108,31 @@ for name in monitor scheduler_logic input_validation; do
 done
 assert_eq "no installer or sudo call" "no" "$([ -e "$TMPDIR/install_calls" ] && echo yes || echo no)"
 
-echo "=== 6. run_all.sh verdicts ==="
+echo "=== 6. pin_resource_readings makes dispatch independent of host load ==="
+# Simulated overload: this checkout's CPU reading is always over any limit.
+echo 'get_cpu_usage() { echo 999; }' >> "$CHECKOUT/bin/monitor.sh"
+probe_dispatch() { # $1 = line to run before the scheduler starts; sets OUT
+    write_probe probe_dispatch <<PROBE
+$1
+TEST_DB=\$(setup_test_db) || exit 1
+export DB_PATH="\$TEST_DB" START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 RESOURCE_THRESHOLD=100
+\$DB_QUERY "INSERT INTO services (container_name) VALUES ('svc');"
+timeout 60s "\$SCHEDULER" > "\$TMPDIR/sched.log" 2>&1 &
+for ((i = 0; i < 150; i++)); do
+    grep -q "Resource limit exceeded: CPU 999%" "\$TMPDIR/sched.log" && echo held && break
+    [ "\$(\$DB_QUERY 'SELECT count(*) FROM jobs;')" = 1 ] && echo dispatched && break
+    sleep 0.2
+done
+PROBE
+    OUT=$(TMPDIR="$SANDBOXES" bash "$CHECKOUT/tests/test_probe_dispatch.sh" 2>/dev/null)
+}
+probe_dispatch ""
+assert_eq "overloaded, not pinned: dispatch is held" "held" "$OUT"
+probe_dispatch "pin_resource_readings"
+assert_eq "overloaded, pinned: dispatch happens" "dispatched" "$OUT"
+assert_eq "pinning changed only the private copy" "0" "$(grep -c 'echo 0; }$' "$CHECKOUT/bin/monitor.sh")"
+
+echo "=== 7. run_all.sh verdicts ==="
 rm -f "$CHECKOUT"/tests/test_probe_*.sh
 for file in "$CHECKOUT"/tests/test_*.sh; do
     [ "$(basename "$file")" = "test_helper.sh" ] || echo 'exit 0' > "$file"

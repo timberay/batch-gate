@@ -102,6 +102,27 @@ assert_exit_code() {
     fi
 }
 
+# Pin every resource reading to idle in this test's private copy of monitor.sh,
+# so real host load cannot hold dispatch back. For tests that need dispatch but
+# are not about the resource gate. Affects schedulers started afterwards.
+# The four sampling readings still take 1s each: some tests rely on the main
+# loop's normal pace of one dispatch every few seconds.
+pin_resource_readings() {
+    local monitor="$PROJECT_ROOT/bin/monitor.sh" fn delay
+    for fn in get_cpu_usage get_iowait get_diskio_usage get_bandwidth_usage \
+        get_mem_usage get_disk_usage get_proc_usage get_cpu_load_average get_swap_usage get_inode_usage; do
+        if ! grep -q "^$fn() {" "$monitor"; then
+            echo "[Error] pin_resource_readings: $fn not found in monitor.sh" >&2
+            exit 1
+        fi
+        case "$fn" in
+            get_cpu_usage | get_iowait | get_diskio_usage | get_bandwidth_usage) delay="sleep 1; " ;;
+            *) delay="" ;;
+        esac
+        echo "$fn() { ${delay}echo 0; }" >> "$monitor"
+    done
+}
+
 # DB Setup Helpers
 # Prints the DB path only after a successful init. Callers must stop on failure
 # (TEST_DB=$(setup_test_db) || exit 1): an empty path would fall back to the

@@ -39,6 +39,7 @@ set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
+pin_resource_readings
 source "$PROJECT_ROOT/bin/monitor.sh" >/dev/null 2>&1   # get_pid_starttime, verify_pid_identity
 
 echo "=== Test: SIGKILL scheduler then restart — recovery contract (A4) ==="
