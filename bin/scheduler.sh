@@ -158,6 +158,17 @@ valid_job() {
     { [ -z "$1" ] || valid_id "$1" 2; } && { [ -z "$2" ] || valid_id "$2"; } && validate_name "$3" 2>/dev/null
 }
 
+# next_id_ok TABLE: SQL condition that the next AUTOINCREMENT id of TABLE is one
+# that valid_id accepts. Inserts depend on it, because a row that the shell
+# refuses after the commit would stay RUNNING without a process.
+next_id_ok() {
+    echo "max(ifnull((SELECT max(id) FROM $1), 0), ifnull((SELECT max(seq) FROM sqlite_sequence WHERE name='$1'), 0)) < $MAX_ID"
+}
+
+log_out_of_range() {
+    log "[Error] Cannot start jobs: an id in the $1 table is out of range. See \"Fix Ids Out of Range\" in README.md."
+}
+
 # Run lifecycle helpers — cycle-based history.
 # Each "run" is one scheduling cycle: opened on window entry (idempotent),
 # closed when all services have a row OR the window ends OR the scheduler
@@ -169,7 +180,8 @@ valid_job() {
 # runs *inside* the IMMEDIATE-locked transaction via WHERE NOT EXISTS,
 # matching the job-admission pattern at the bottom of the main loop.
 # Args: $1 = triggered_by value ('auto' | 'manual' | 'init'). Defaults to 'auto'.
-# Stdout: the run id (integer). Returns non-zero on error (with empty stdout).
+# Stdout: the run id (integer). Returns non-zero on error (with empty stdout);
+# 2 means that the run id would be out of range, which the caller reports.
 run_open_if_none() {
     local TRIGGERED_BY="${1:-auto}"
     case "$TRIGGERED_BY" in
@@ -182,13 +194,16 @@ run_open_if_none() {
 INSERT INTO runs (started_at, status, triggered_by, total_services) \
 SELECT datetime('now', 'localtime'), 'RUNNING', '$TRIGGERED_BY', \
        (SELECT COUNT(*) FROM services WHERE is_active=1) \
-WHERE NOT EXISTS (SELECT 1 FROM runs WHERE status='RUNNING'); \
+WHERE NOT EXISTS (SELECT 1 FROM runs WHERE status='RUNNING') \
+  AND $(next_id_ok runs); \
 SELECT CASE WHEN changes() > 0 \
             THEN last_insert_rowid() \
-            ELSE (SELECT id FROM runs WHERE status='RUNNING' ORDER BY id DESC LIMIT 1) \
+            ELSE ifnull((SELECT id FROM runs WHERE status='RUNNING' AND id BETWEEN 1 AND $MAX_ID \
+                         ORDER BY id DESC LIMIT 1), 'OUT_OF_RANGE') \
        END; \
 COMMIT;") || { log "[Error] run_open_if_none: db query failed"; return 1; }
 
+    [ "$RESULT" = "OUT_OF_RANGE" ] && return 2
     if ! valid_id "$RESULT"; then
         log "[Error] run_open_if_none: unexpected DB result '$RESULT'"
         return 1
@@ -627,11 +642,15 @@ if [[ "$1" != "--no-run" ]]; then
 INSERT INTO jobs (service_id, status, start_time) \
 SELECT $S_ID, 'RUNNING', datetime('now', 'localtime') \
 WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MANUAL_MAX_CONCURRENT \
-  AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$S_ID AND status='RUNNING'); \
-SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() ELSE 0 END; \
-COMMIT;")
+  AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$S_ID AND status='RUNNING') \
+  AND $(next_id_ok jobs); \
+SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
+COMMIT;") || JOB_ID=""
 
-        if [ $? -ne 0 ] || ! valid_id "$JOB_ID" 0; then
+        if [ "$JOB_ID" = "OUT_OF_RANGE" ]; then
+            log_out_of_range jobs
+            exit 1
+        elif ! valid_id "$JOB_ID" 0; then
             log "[Error] Failed to create job record in database for $S_NAME. Skipping..."
             exit 1
         fi
@@ -894,6 +913,7 @@ COMMIT;")
     run_recover_stale
 
     CURRENT_RUN_ID=""
+    OUT_OF_RANGE_REPORTED=""  # table named in the last out-of-range error
     while true; do
         # Log Cleanup (Keep last N days)
         CUR_DATE=$(date +%Y%m%d)
@@ -1038,7 +1058,14 @@ FROM services s WHERE s.is_active=1;")
 
             # Idempotent: opens a new run only if none is currently RUNNING.
             CURRENT_RUN_ID=$(run_open_if_none auto)
-            if ! valid_id "$CURRENT_RUN_ID"; then
+            RUN_OPEN_EXIT=$?
+            if [ "$RUN_OPEN_EXIT" -eq 2 ]; then
+                # Only an operator can fix this, so say it once.
+                [ "$OUT_OF_RANGE_REPORTED" = "runs" ] || log_out_of_range runs
+                OUT_OF_RANGE_REPORTED="runs"
+                sleep 30
+                continue
+            elif ! valid_id "$CURRENT_RUN_ID"; then
                 log "[Error] Failed to open or recover a run. Retrying in 30s..."
                 sleep 30
                 continue
@@ -1190,11 +1217,16 @@ FROM services s WHERE s.is_active=1;")
 INSERT INTO jobs (service_id, run_id, status, start_time) \
 SELECT $NEXT_SERVICE_ID, $CURRENT_RUN_ID, 'RUNNING', datetime('now', 'localtime') \
 WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MAX_CONCURRENT \
-  AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='RUNNING'); \
-SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() ELSE 0 END; \
-COMMIT;")
+  AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='RUNNING') \
+  AND $(next_id_ok jobs); \
+SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
+COMMIT;") || JOB_ID=""
 
-                            if [ $? -ne 0 ] || ! valid_id "$JOB_ID" 0; then
+                            if [ "$JOB_ID" = "OUT_OF_RANGE" ]; then
+                                [ "$OUT_OF_RANGE_REPORTED" = "jobs" ] || log_out_of_range jobs
+                                OUT_OF_RANGE_REPORTED="jobs"
+                                exec {svc_lock_fd}>&-
+                            elif ! valid_id "$JOB_ID" 0; then
                                 log "[Error] Failed to create job record in database for $CONTAINER_NAME. Skipping..."
                                 exec {svc_lock_fd}>&-
                             elif [ "$JOB_ID" = "0" ]; then
@@ -1226,6 +1258,7 @@ COMMIT;")
                                 # Update DB with PID + starttime for crash-safe recovery
                                 "$DB_QUERY" "UPDATE jobs SET pid=$PID, pid_starttime=${PID_STARTTIME:-NULL}, process_state='RUNNING' WHERE id=$JOB_ID;"
                                 log "Background PID=$PID started for $CONTAINER_NAME (Job ID: $JOB_ID)"
+                                OUT_OF_RANGE_REPORTED=""
                                 BG_LAST_CPU["$CONTAINER_NAME"]=""
                                 BG_IDLE_SINCE["$CONTAINER_NAME"]=0
                                 # Close the scheduler-side FD; the subshell

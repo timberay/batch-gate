@@ -65,6 +65,15 @@ RUN3=$(run_open_if_none auto)
 [ "$RUN3" -gt "$RUN1" ] && PASS=$((PASS+1)) && echo "[Pass] new open creates new id" \
                        || { FAIL=$((FAIL+1)); echo "[Fail] new open did not create new id (got '$RUN3', prev '$RUN1')"; }
 
+# 7. A run whose id would be out of range is not opened
+run_close "$RUN3" COMPLETED
+$DB_QUERY "UPDATE sqlite_sequence SET seq=999999999999998 WHERE name='runs';"
+assert_eq "the last id in range is used" "999999999999999" "$(run_open_if_none auto)"
+run_close 999999999999999 COMPLETED
+OUT=$(run_open_if_none auto)
+assert_eq "the next one is refused with exit code 2 and no output" "2|" "$?|$OUT"
+assert_eq "no run is left open" "" "$(run_current_id)"
+
 cleanup_test_db "$TEST_DB"
 
 echo "--- triggered_by accepts auto / manual / init ---"

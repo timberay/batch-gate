@@ -205,6 +205,17 @@ exactly what was just deleted. Stop the live instance first
 ./bin/scheduler.sh --purge-all
 ```
 
+### Fix Ids Out of Range
+Jobs and runs get ids from 1 to 999999999999999. A row added by hand with a larger id
+pushes every later id out of that range, even after the row is deleted. The helper then
+starts no job and logs `an id in the jobs table is out of range` (or `runs`) once. Delete
+such rows and correct the sequence, in the table that the message names. The helper goes
+on at its next check:
+```bash
+./bin/db_query.sh "DELETE FROM jobs WHERE id NOT BETWEEN 1 AND 999999999999999;
+UPDATE sqlite_sequence SET seq=(SELECT ifnull(max(id), 0) FROM jobs) WHERE name='jobs';"
+```
+
 ### Run Jobs One by One (--sequence)
 If you want the helper to wait for each box to finish before starting the next one (no parallel work):
 ```bash
@@ -315,7 +326,7 @@ You can also run a single game:
 ./tests/test_init_with_in_flight.sh          # Check --init refuses while a live scheduler is running, sweeps stale RUNNING to ORPHANED when proceeding
 ./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running (same detection as --init), proceeds past stale lock files
 ./tests/test_service_option.sh               # Check if running one box right away works
-./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works
+./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
 ./tests/test_status_output.sh                # Check the status reports
 ./tests/test_status_partial_aborted.sh       # Check --status renders PARTIAL/ABORTED runs and ORPHANED rows coherently

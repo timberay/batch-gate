@@ -34,13 +34,15 @@
 #        reported by id, while the valid service runs once. The project path
 #        contains a space and the working directory holds files whose names
 #        match BG_PIDS[svc-ok] as a glob pattern.
+#   B6   the next job or run id is out of range → no row is left RUNNING, the
+#        cause is reported, and work resumes after the fix from README.md.
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
 SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"
 
-echo "[Test] --service bad-input contract (B4a–B4h) and bad names in the DB (B5)..."
+echo "[Test] --service bad-input contract (B4a–B4h) and damaged data in the DB (B5–B6)..."
 
 # ------------------------------------------------------------------
 # Fresh isolated DB. Single active service "svc-active" plus an
@@ -349,6 +351,77 @@ assert_eq "B5: no bad name reaches the log" "0" "$(grep -cE 'bad|0{50}' "$OUT")"
 assert_eq "B5: completion is not claimed for all services" "0" "$(grep -c 'All active services completed' "$OUT")"
 (cd "$SPACED/cwd" && ../bin/scheduler.sh --service svc-ok) >/dev/null 2>&1
 assert_eq "B5: --service works from a path with a space" "0" "$?"
+[ "$FAIL" -eq 0 ] || cat "$OUT"
+
+# ------------------------------------------------------------------
+# B6: ids out of range. A past row, even a deleted one, moves the
+# AUTOINCREMENT sequence beyond the ids that the scheduler accepts.
+# ------------------------------------------------------------------
+export DB_PATH="$PROJECT_ROOT/data/sequence.db" LOG_DIR="$PROJECT_ROOT/logs/sequence"
+sqlite3 -bail "$DB_PATH" < "$PROJECT_ROOT/sql/init_db.sql" >/dev/null || exit 1
+BAD_ID=1234567890123456
+sqlite3 "$DB_PATH" "INSERT INTO services (id, container_name) VALUES (1, 'svc-ok');
+    INSERT INTO jobs (id, service_id, status) VALUES ($BAD_ID, 1, 'FAILED');
+    INSERT INTO runs (id, started_at, status) VALUES ($BAD_ID, '2026-01-01 00:00:00', 'COMPLETED');
+    DELETE FROM runs;"
+# The fix documented in README.md, for one table.
+fix_ids() {
+    "$DB_QUERY" "DELETE FROM $1 WHERE id NOT BETWEEN 1 AND 999999999999999;
+UPDATE sqlite_sequence SET seq=(SELECT ifnull(max(id), 0) FROM $1) WHERE name='$1';"
+}
+# Wait until the main loop has passed its heartbeat N more times.
+wait_iterations() {
+    local n="$1" last now i
+    last="$("$DB_QUERY" "SELECT last_pulse FROM heartbeat;")"
+    for ((i = 0; i < 60 && n > 0; i++)); do
+        sleep 1
+        now="$("$DB_QUERY" "SELECT last_pulse FROM heartbeat;")"
+        [ "$now" = "$last" ] || n=$((n - 1))
+        last="$now"
+    done
+    [ "$n" -eq 0 ]
+}
+wait_log() {
+    local i
+    for ((i = 0; i < 60; i++)); do
+        grep -q "$1" "$OUT" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+OUT=$("$SCHEDULER" --service svc-ok 2>&1)
+assert_eq "B6: --service exits 1" "1" "$?"
+assert_eq "B6: --service names the cause" "1" "$(grep -c 'id.* jobs table.*out of range.*README.md' <<< "$OUT")"
+assert_eq "B6: --service leaves no new job row" "$BAD_ID|FAILED" "$("$DB_QUERY" "SELECT id, status FROM jobs;")"
+
+# Shorten the 30s error retry in this private copy.
+sed -i 's/^\( *\)sleep 30$/\1sleep 1/' "$SCHEDULER"
+assert_eq "B6: error retry shortened for this test" "0" "$(grep -c 'sleep 30' "$SCHEDULER")"
+OUT="$TMPDIR/b6.log"
+START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 MAX_CONCURRENT_JOBS=1 KILL_GRACE_SEC=0 JOB_IDLE_TIMEOUT=0 \
+    "$SCHEDULER" > "$OUT" 2>&1 &
+SCHED_PID=$!
+wait_log 'runs table.*out of range' && wait_iterations 2
+assert_eq "B6: the main loop kept checking with a bad run id" "0" "$?"
+assert_eq "B6: no run is left open" "0" "$("$DB_QUERY" "SELECT COUNT(*) FROM runs;")"
+fix_ids runs
+wait_log 'jobs table.*out of range' && wait_iterations 2
+assert_eq "B6: the main loop kept checking with a bad job id" "0" "$?"
+assert_eq "B6: no job row is added" "$BAD_ID|FAILED" "$("$DB_QUERY" "SELECT id, status FROM jobs;")"
+assert_eq "B6: the open run counts nothing as completed" "1|RUNNING|0" \
+    "$("$DB_QUERY" "SELECT id, status, completed_count FROM runs;")"
+assert_eq "B6: the service lock is free" "0" "$(flock -n "$DB_PATH.svc.svc-ok.lock" true; echo $?)"
+fix_ids jobs
+wait_log 'services completed for this window session'
+kill -TERM "$SCHED_PID" 2>/dev/null
+wait "$SCHED_PID" 2>/dev/null
+assert_eq "B6: after the fix the job runs in the open run" "1|1|COMPLETED" \
+    "$("$DB_QUERY" "SELECT id, run_id, status FROM jobs;")"
+assert_eq "B6: each cause is reported once" "1 1" \
+    "$(grep -c 'runs table.*out of range' "$OUT") $(grep -c 'jobs table.*out of range' "$OUT")"
+"$SCHEDULER" --service svc-ok >/dev/null 2>&1
+assert_eq "B6: after the fix --service works" "0|2" "$?|$("$DB_QUERY" "SELECT max(id) FROM jobs WHERE status='COMPLETED';")"
 [ "$FAIL" -eq 0 ] || cat "$OUT"
 export DB_PATH="$TEST_DB"
 
