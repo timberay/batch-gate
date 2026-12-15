@@ -556,7 +556,7 @@ WHERE run_id=$OPEN_RUN AND status='RUNNING'; \
 SELECT changes(); \
 UPDATE runs SET status='ABORTED', ended_at=datetime('now','localtime') WHERE id=$OPEN_RUN; \
 COMMIT;"); then
-                log "[Error] --init failed: run #$OPEN_RUN and its jobs were not changed."
+                log "[Error] --init failed. Use --status to check whether run #$OPEN_RUN and its jobs were changed."
                 exit 1
             fi
             if [ "$RUNNING_JOBS" -gt 0 ]; then
@@ -579,7 +579,7 @@ COMMIT;"); then
         log "[Warning] --purge-all: deleting ALL jobs and runs. This cannot be undone."
         # One line, so that sqlite3 skips COMMIT after an error.
         if ! "$DB_QUERY" "BEGIN IMMEDIATE; DELETE FROM jobs; DELETE FROM runs; COMMIT;"; then
-            log "[Error] --purge-all failed. Nothing was deleted."
+            log "[Error] --purge-all failed. Use --status to check whether anything was deleted."
             exit 1
         fi
         log "All jobs and runs cleared. Services table preserved (configuration is not history)."
