@@ -18,6 +18,7 @@ TESTS=(
     db_query_fixes
     db_stress
     dedup_by_run
+    dispatch_speed
     error_skip
     exec_redirect
     failed_then_retry_next_cycle

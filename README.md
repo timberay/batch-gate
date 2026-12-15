@@ -30,7 +30,7 @@ This is a Bash-based helper that organizes batch jobs for more than 70 service b
 - **Single-Instance Lock**: The scheduler holds an `flock` on a lock file at startup. A second scheduler launched against the same DB exits immediately, preventing two main loops from racing on job admission.
 - **Graceful Termination (KILL_GRACE_SEC)**: When killing a job tree, SIGTERM goes to the whole process group, then `KILL_GRACE_SEC` seconds (default 10) elapse before SIGKILL. The grace period gives SIGTERM-respecting workloads time to flush state. Identity is re-verified immediately before each signal pass so PID reuse during the wait window cannot redirect the SIGKILL to an unrelated process.
 - **Signal-Isolated Job Spawning**: Spawned job subshells trap-ignore SIGTERM/SIGINT. This way, when the scheduler receives a shutdown signal, `cleanup_and_exit` walks the recorded `BG_PIDS` deterministically rather than losing track because the broadcast already terminated children out of order.
-- **Fixed Checking Time**: It follows a strict schedule (like every 5 minutes) to scan for new tasks.
+- **Fixed Checking Time**: It scans for new tasks on a schedule (like every 5 minutes), and sooner after it starts a job or when a running job ends.
 - **Safe Notebook**: It uses special tricks (WAL and Busy Timeout) so many programs can talk to the notebook at the same time without problems.
 - **Automatic Schema Updates**: It automatically fixes the notebook layout (adds missing columns) every time it starts, so you don't have to worry about manual updates.
 - **Status Reports**: Use the `--status` command to see a summary of what has been done.
@@ -248,7 +248,7 @@ with code 1 before it writes anything:
 | `START_TIME` | When work begins | `18:00` |
 | `END_TIME` | When work ends | `06:00` |
 | `RESOURCE_THRESHOLD` | How busy the computer can be (%) | `70` |
-| `CHECK_INTERVAL` | How long to wait between checks (seconds) | `300` |
+| `CHECK_INTERVAL` | Longest wait between checks, and the wait before failed jobs are tried again (seconds). After starting a job, or when a running job ends, the helper checks again within about 10 seconds | `300` |
 | `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
 | `JOB_IDLE_TIMEOUT` | How long a job can be idle before timeout (seconds, 0=disabled) | `300` (`.env.example` sets `3600`) |

@@ -841,6 +841,25 @@ COMMIT;") || JOB_ID=""
         done
     }
 
+    # Pause between two iterations of the main loop: SHORT_INTERVAL after a job
+    # was started, otherwise INTERVAL, cut short once a tracked job has ended.
+    # INTERVAL is also the shortest pause if it is below SHORT_INTERVAL.
+    SHORT_INTERVAL=10
+    wait_for_next_check() {
+        local LEFT=$INTERVAL STEP PID
+        while [ "$LEFT" -gt 0 ]; do
+            STEP=$((LEFT < SHORT_INTERVAL ? LEFT : SHORT_INTERVAL))
+            sleep "$STEP"
+            LEFT=$((LEFT - STEP))
+            [ "$JOB_STARTED" = true ] && return
+            for PID in "${BG_PIDS[@]}"; do
+                case "$(get_process_state "$PID")" in
+                    EXITED|ZOMBIE) return ;;
+                esac
+            done
+        done
+    }
+
     # Detect legacy RUNNING rows lacking pid_starttime (left over from a
     # pre-(PID,starttime) scheduler version). They cannot be identity-verified
     # and will be marked ORPHANED below; surface a single explicit log line
@@ -900,6 +919,8 @@ COMMIT;") || JOB_ID=""
     CURRENT_RUN_ID=""
     OUT_OF_RANGE_REPORTED=""  # table named in the last out-of-range error
     while true; do
+        JOB_STARTED=false
+
         # Log Cleanup (Keep last N days)
         CUR_DATE=$(date +%Y%m%d)
         if [ "$LAST_LOG_CLEANUP" != "$CUR_DATE" ]; then
@@ -1111,6 +1132,10 @@ FROM services s WHERE s.is_active=1;")
                         log "Run #$CURRENT_RUN_ID closed COMPLETED (all dispatched services reached a terminal status)."
                         run_close "$CURRENT_RUN_ID" COMPLETED
                         CURRENT_RUN_ID=""
+                        # The full interval even if a tracked job ends: the next
+                        # iteration may retry the services that failed.
+                        sleep "$INTERVAL"
+                        continue
                     else
                         IN_FLIGHT=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE run_id=$CURRENT_RUN_ID AND status='RUNNING';")
                         log "All services dispatched in run #$CURRENT_RUN_ID; waiting for ${IN_FLIGHT:-?} in-flight job(s) to finish."
@@ -1167,7 +1192,7 @@ FROM services s WHERE s.is_active=1;")
                         # the new dispatch to the next iteration so the
                         # reap's DB commit is durable and CURRENT_RUNNING is
                         # re-sampled cleanly. (Falls through to the natural
-                        # sleep $INTERVAL at the bottom of the main loop.)
+                        # pause at the bottom of the main loop.)
                         log "[Reap] BG_PID for $CONTAINER_NAME (PID=${BG_PIDS[$CONTAINER_NAME]}) is dead but unreaped; reaping before re-dispatch."
                         reap_bg_processes
                     else
@@ -1238,6 +1263,7 @@ COMMIT;") || JOB_ID=""
                                 # the lock alive across any scheduler-side crash.
                                 ( trap '' SIGTERM SIGINT; run_indexing_task "$CONTAINER_NAME" ) &
                                 PID=$!
+                                JOB_STARTED=true
                                 # Capture starttime alongside PID. PID alone is ambiguous
                                 # because the kernel recycles PID numbers, so identity
                                 # checks during recovery / stale-expire compare against
@@ -1263,8 +1289,7 @@ COMMIT;") || JOB_ID=""
             fi
         fi
         
-        # Always sleep for the interval regardless of task execution
-        sleep "$INTERVAL"
+        wait_for_next_check
         
     done
 fi
