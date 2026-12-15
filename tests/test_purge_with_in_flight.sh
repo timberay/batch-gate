@@ -33,7 +33,7 @@ $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('pa-svc-a',1)
 # Launch a real scheduler in background with always-open window so it grabs the
 # flock and starts dispatching. timeout caps the run time as a safety net.
 export START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 RESOURCE_THRESHOLD=100 MAX_CONCURRENT_JOBS=2 KILL_GRACE_SEC=1
-timeout 20s "$SCHEDULER" >/dev/null 2>&1 &
+timeout 60s "$SCHEDULER" >/dev/null 2>&1 &
 SCHEDULER_PID=$!
 
 # Wait up to 10s for the scheduler to record its PID in the lock file
@@ -55,6 +55,15 @@ if [[ ! "$LIVE" =~ ^[0-9]+$ ]]; then
     print_test_summary; exit 1
 fi
 PASS=$((PASS+1)); echo "[Pass] PA1/precondition: live scheduler PID=$LIVE in lock file"
+
+# The lock is recorded before the scheduler opens its run. Wait until the run
+# and both jobs are in the DB, so the snapshot below does not race with the
+# scheduler's own inserts (the last job then runs for another 2s).
+deadline=$(( $(date +%s) + 40 ))
+while [ "$(date +%s)" -lt $deadline ]; do
+    [ "$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE run_id IS NOT NULL;" 2>/dev/null)" = "2" ] && break
+    sleep 0.2
+done
 
 # Snapshot DB state pre-purge so we can assert it's unchanged after refusal.
 PRE_RUNS=$($DB_QUERY "SELECT COUNT(*) FROM runs;")

@@ -13,6 +13,16 @@ echo "[Test] Error Skip Test Started..."
 export START_TIME="00:00"
 export END_TIME="23:59"
 
+# Dispatch waits while the host is busy (real resource readings), so after the
+# fixed observation time allow up to 50s more for the expected job to show up.
+wait_for_job() { # $1 = service id, $2 = SQL list of accepted statuses
+    local deadline=$((SECONDS + 50))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        [ "$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$1 AND status IN ($2);" 2>/dev/null)" -ge 1 ] 2>/dev/null && return
+        sleep 1
+    done
+}
+
 # ----------------------------------------------------------------------
 # Scenario 1: FAILED service is skipped; next eligible service runs.
 # ----------------------------------------------------------------------
@@ -44,9 +54,10 @@ BASELINE_FAIL_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_
 
 export CHECK_INTERVAL=1
 export RESOURCE_THRESHOLD=100
-RAO_TEST_RUN="$TMPDIR/scenario1" timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario1" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
+wait_for_job "$SVC_OK_ID" "'COMPLETED'"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 # Reap any orphaned dispatch wrappers (subshells with `trap '' SIGTERM`)
@@ -96,9 +107,10 @@ $DB_QUERY "INSERT INTO jobs (service_id, run_id, status, start_time, end_time, d
 # Count rows in run 1 only — see Scenario 1 rationale.
 BASELINE_TO_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_TIMEOUT_ID AND run_id=1;")
 
-RAO_TEST_RUN="$TMPDIR/scenario2" timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario2" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
+wait_for_job "$SVC_OK2_ID" "'COMPLETED'"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario2"
@@ -142,9 +154,10 @@ $DB_QUERY "INSERT INTO jobs (service_id, status, start_time, end_time, duration,
                    datetime('now', 'localtime', '-24 hours'),
                    1, 'Pre-seeded old FAILED for test');"
 
-RAO_TEST_RUN="$TMPDIR/scenario3" timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario3" timeout 75s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
+wait_for_job "$SVC_OLD_ID" "'RUNNING','COMPLETED'"
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario3"
