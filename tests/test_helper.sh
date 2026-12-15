@@ -30,8 +30,9 @@ kill_marked_processes() {
 # Sandbox
 # Sourcing this file re-runs the calling test inside a private copy of
 # bin/, sql/ and tests/ (no .env, data/ or logs/), then exits with its status.
-# Only the copy's own path marks a test as already isolated, so an inherited
-# RAO_TEST_SANDBOX cannot make a test run against the real checkout.
+# A test counts as isolated only if its project has the .rao-test-sandbox file
+# created next to it here. RAO_TEST_SANDBOX alone proves nothing: it can be
+# inherited, even naming the real checkout.
 run_in_sandbox() {
     local test_file="$1"
     shift
@@ -50,7 +51,8 @@ run_in_sandbox() {
     trap 'exit 129' HUP
 
     mkdir -p "$sandbox/home" "$sandbox/tmp" "$sandbox/project/data" "$sandbox/project/logs" &&
-        cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$PROJECT_ROOT/tests" "$sandbox/project/" || exit 1
+        cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$PROJECT_ROOT/tests" "$sandbox/project/" &&
+        touch "$sandbox/.rao-test-sandbox" || exit 1
 
     # Run in the background so signals are handled at once; --default-signal
     # undoes the SIGINT/SIGQUIT ignore that bash gives background children.
@@ -63,7 +65,7 @@ run_in_sandbox() {
     exit "$?"
 }
 
-if [ -z "${RAO_TEST_SANDBOX:-}" ] || ! [ "$RAO_TEST_SANDBOX" -ef "$PROJECT_ROOT" ]; then
+if [ ! -f "$PROJECT_ROOT/../.rao-test-sandbox" ] || [ ! "${RAO_TEST_SANDBOX:-}" -ef "$PROJECT_ROOT" ]; then
     run_in_sandbox "${BASH_SOURCE[1]}" "$@"
 fi
 

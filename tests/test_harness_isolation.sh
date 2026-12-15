@@ -44,8 +44,9 @@ printf '%s\n' "$PROJECT_ROOT" "$DB_PATH" "$LOG_DIR" "$HOME" "$TMPDIR"
 exit 7
 PROBE
 BEFORE=$(checkout_state)
-# An inherited marker, DB_PATH or LOG_DIR must not defeat the isolation.
-OUT=$(TMPDIR="$SANDBOXES/" DB_PATH="$CHECKOUT/data/scheduler.db" LOG_DIR="$CHECKOUT/logs" \
+# Inherited variables must not defeat the isolation, not even a marker that
+# names the checkout itself.
+OUT=$(RAO_TEST_SANDBOX="$CHECKOUT" TMPDIR="$SANDBOXES/" DB_PATH="$CHECKOUT/data/scheduler.db" LOG_DIR="$CHECKOUT/logs" \
     bash "$CHECKOUT/tests/test_probe_paths.sh")
 assert_eq "exit status of the test is passed through" "7" "$?"
 assert_eq "project, DB, logs, HOME and TMPDIR are all in the sandbox" "5" "$(grep -c "^$SANDBOXES/rao-test\." <<< "$OUT")"
