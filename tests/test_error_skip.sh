@@ -13,8 +13,17 @@ echo "[Test] Error Skip Test Started..."
 export START_TIME="00:00"
 export END_TIME="23:59"
 
-# Dispatch waits while the host is busy (real resource readings), so after the
-# fixed observation time allow up to 50s more for the expected job to show up.
+# These scenarios are about job selection, not the resource gate. Pin every
+# reading to idle in this test's private copy of monitor.sh so that real host
+# load cannot hold dispatch back.
+for fn in get_cpu_usage get_mem_usage get_disk_usage get_diskio_usage get_bandwidth_usage \
+    get_proc_usage get_cpu_load_average get_iowait get_swap_usage get_inode_usage; do
+    grep -q "^$fn() {" "$PROJECT_ROOT/bin/monitor.sh" || { echo "[Fail] $fn not found in monitor.sh"; exit 1; }
+    echo "$fn() { echo 0; }" >> "$PROJECT_ROOT/bin/monitor.sh"
+done
+
+# After the fixed observation time, allow up to 50s more for the expected job
+# to show up on a slow host.
 wait_for_job() { # $1 = service id, $2 = SQL list of accepted statuses
     local deadline=$((SECONDS + 50))
     while [ "$SECONDS" -lt "$deadline" ]; do
