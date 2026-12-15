@@ -192,7 +192,9 @@ bash tests/run_all.sh
 ```
 It prints one verdict with the exit code per file and exits non-zero if any test
 fails, is missing, or is not listed in `tests/run_all.sh`. When you add a test, add
-its name to that list.
+its name to that list. If it needs the main loop to start jobs but is not about the
+resource limits, call `pin_resource_readings` right after sourcing `test_helper.sh`, so
+a busy computer cannot hold the jobs back.
 
 Each test runs in its own private copy of `bin/`, `sql/` and `tests/` under
 `${TMPDIR:-/tmp}/rao-test.*`, with its own database, logs, `HOME` and `TMPDIR`. Your
