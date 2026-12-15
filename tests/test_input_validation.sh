@@ -52,6 +52,15 @@ assert_pass "validate_name 'svc_01.prod'" "Valid name 'svc_01.prod'"
 assert_fail "validate_name 'svc\$123'" "Invalid character '\$' in name"
 assert_fail "validate_name \"'; DROP TABLE services; --\"" "SQL Injection attempt in name"
 assert_fail "validate_name 'box-1; rm -rf /'" "Command injection attempt in name"
+for name in "" -x .x _x $'x\n' $'\nx' $'x\ny' 'x|y' 'x y' 'é'; do
+    assert_fail 'validate_name "$name"' "Invalid name $(printf '%q' "$name")"
+done
+# The lock file "<database>.svc.<name>.lock" must fit in the 255 bytes of a file name.
+DB_PATH="/some/directory/작업.db"
+printf -v name '%*s' $((255 - $(printf '%s' "작업.db.svc..lock" | wc -c))) ""
+name="${name// /x}"
+assert_pass 'validate_name "$name"' "Longest name whose lock file can be created"
+assert_fail 'validate_name "${name}x"' "Name one byte too long for its lock file"
 
 # 3. .env is parsed, never executed
 echo "[Test] .env Parsing..."

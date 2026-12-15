@@ -238,12 +238,21 @@ validate_integer() {
     return 0
 }
 
-# Validate if input is a safe name (alphanumeric, hyphen, underscore, dot)
-# Suitable for container names, service names, etc.
+# Print the length limit of a service name: the name of its lock file,
+# "<database>.svc.<name>.lock", must fit in the 255 bytes of a file name.
+service_name_max() {
+    local LC_ALL=C
+    local lock_name="${DB_PATH##*/}.svc..lock"
+    echo $((255 - ${#lock_name}))
+}
+
+# Validate if input is a safe service name: a letter or digit, then letters,
+# digits, '.', '_' and '-'. VALID_SERVICE in scheduler.sh is the same rule in SQL.
 validate_name() {
-    local val="$1"
-    if [[ ! "$val" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-        echo "[Error] Invalid name input: '$val'. Only alphanumeric, '.', '_', and '-' are allowed." >&2
+    local val="$1" max
+    max="$(service_name_max)"
+    if [[ ! "$val" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || [ "${#val}" -gt "$max" ]; then
+        echo "[Error] Invalid name input: '$val'. A name starts with a letter or digit, then only alphanumeric, '.', '_', and '-' are allowed, up to $max characters." >&2
         return 1
     fi
     return 0

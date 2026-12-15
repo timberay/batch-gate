@@ -99,6 +99,16 @@ Add the names of the boxes you want to organize:
 ./bin/db_query.sh "INSERT INTO services (container_name, priority) VALUES ('box-1', 10);"
 ./bin/db_query.sh "INSERT INTO services (container_name, priority) VALUES ('box-2', 5);"
 ```
+A name starts with a letter or digit and then has only letters, digits, `.`, `_` and `-`.
+Its lock file, `<database file>.svc.<name>.lock`, must fit in 255 bytes, so with
+`scheduler.db` a name can have up to 233 characters.
+
+The helper never runs an active service whose name breaks these rules, and it does not
+hold back the others. It logs `Not running active services with an invalid name or id`
+with their ids at every check. Fix the name by id:
+```bash
+./bin/db_query.sh "UPDATE services SET container_name='box-3' WHERE id=3;"
+```
 
 ### 5. Start the Helper!
 ```bash
@@ -305,7 +315,7 @@ You can also run a single game:
 ./tests/test_init_with_in_flight.sh          # Check --init refuses while a live scheduler is running, sweeps stale RUNNING to ORPHANED when proceeding
 ./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running (same detection as --init), proceeds past stale lock files
 ./tests/test_service_option.sh               # Check if running one box right away works
-./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics
+./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
 ./tests/test_status_output.sh                # Check the status reports
 ./tests/test_status_partial_aborted.sh       # Check --status renders PARTIAL/ABORTED runs and ORPHANED rows coherently
@@ -319,7 +329,7 @@ You can also run a single game:
 ./tests/test_migrate_constraint.sh         # Check schema migration with constraints
 
 # Process & Recovery
-./tests/test_orphan_status.sh              # Check if the helper detects jobs after a crash
+./tests/test_orphan_status.sh              # Check if the helper detects jobs after a crash, and that damaged job rows never lead to a signal or change another job
 ./tests/test_orphan_recovery_fix.sh        # Check if orphaned jobs are recovered correctly
 ./tests/test_kill_validation.sh            # Check kill_process_tree refuses PID 0/1/empty/non-numeric (no system damage)
 ./tests/test_instance_lock.sh              # Check that two scheduler instances cannot run on the same DB
@@ -350,6 +360,11 @@ Setting values are now checked as described in [Changing the Rules](#changing-th
 Fix values that used to slip through, such as `9:00`, `0.5`, `010` or a threshold above
 100. `MAX_CONCURRENT_JOBS=0` used to fall back to 3 and now starts no new job; negative
 and non-numeric values used to fall back too and are now refused.
+
+Service names are now checked as described in [Add Your Batch Jobs](#4-add-your-batch-jobs).
+Rename services whose name starts with `.`, `_` or `-`, or they no longer run. A job row
+with a damaged name, PID or starttime is closed without sending a signal, and its id is
+logged.
 
 When upgrading from a pre-(PID, starttime) version, any jobs left in the
 RUNNING state by the old scheduler will lack a recorded `pid_starttime`

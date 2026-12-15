@@ -112,6 +112,79 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# ============================================================
+# Test 7: Damaged rows never lead to a signal or to another job's row
+# ============================================================
+echo ""
+echo "--- Test 7: damaged rows at recovery and expiry ---"
+
+cleanup_test_db "$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1
+export DB_PATH="$TEST_DB"
+
+# Unrelated processes that the damaged rows point at, with their real identity.
+sleep 300 &
+VICTIM1=$!
+sleep 300 &
+VICTIM2=$!
+START1=$(cut -d' ' -f22 "/proc/$VICTIM1/stat")
+START2=$(cut -d' ' -f22 "/proc/$VICTIM2/stat")
+
+# Service 2 has a name that would read as one more row: "20|VICTIM1|START1|forged".
+# Jobs 31 and 41 have a pid that would push VICTIM2 and START2 into the next columns.
+"$DB_QUERY" "INSERT INTO services (id, container_name) VALUES
+    (1, 'svc-good'), (2, 'x' || char(10) || '20|$VICTIM1|$START1|forged'), (3, 'svc-text');
+INSERT INTO jobs (id, service_id, status, pid, pid_starttime, start_time) VALUES
+    (20, 1, 'COMPLETED', NULL, NULL, datetime('now','localtime')),
+    (30, 2, 'RUNNING', 99999, 1, datetime('now','localtime')),
+    (31, 3, 'RUNNING', '$VICTIM2|$START2|forged', 1, datetime('now','localtime')),
+    (32, 3, 'RUNNING', $VICTIM2, '$START2|x', datetime('now','localtime')),
+    (33, 3, 'RUNNING', 1, 1, datetime('now','localtime')),
+    (34, 1, 'RUNNING', 99999, NULL, datetime('now','localtime')),
+    (40, 2, 'ORPHANED', 99999, 1, datetime('now','localtime','-3 hours')),
+    (41, 3, 'ORPHANED', '$VICTIM2|$START2|forged', 1, datetime('now','localtime','-3 hours')),
+    (42, 3, 'ORPHANED', $VICTIM2, 1.5, datetime('now','localtime','-3 hours')),
+    (43, 1, 'ORPHANED', NULL, NULL, datetime('now','localtime','-3 hours'));"
+
+# An empty window (start = end) keeps the main loop from starting jobs.
+OUT="$TMPDIR/damaged.log"
+START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 JOB_TIMEOUT_SEC=3600 KILL_GRACE_SEC=0 \
+    "$PROJECT_ROOT/bin/scheduler.sh" > "$OUT" 2>&1 &
+SCHED_PID=$!
+for ((i = 0; i < 30; i++)); do
+    grep -q 'Outside working hours' "$OUT" && break
+    sleep 1
+done
+kill -TERM "$SCHED_PID"
+wait "$SCHED_PID"
+
+assert_eq "process named by a forged row is alive" "yes" "$(kill -0 "$VICTIM1" 2>/dev/null && echo yes || echo no)"
+assert_eq "process named by shifted columns is alive" "yes" "$(kill -0 "$VICTIM2" 2>/dev/null && echo yes || echo no)"
+assert_eq "the job a forged row points at is unchanged" "COMPLETED" "$("$DB_QUERY" "SELECT status FROM jobs WHERE id=20;")"
+assert_eq "running rows end as ORPHANED" "30 31 32 33 34" \
+    "$("$DB_QUERY" "SELECT group_concat(id, ' ') FROM jobs WHERE id BETWEEN 30 AND 39 AND status='ORPHANED';")"
+assert_eq "expired rows end as TIMEOUT" "40 41 42 43" \
+    "$("$DB_QUERY" "SELECT group_concat(id, ' ') FROM jobs WHERE id BETWEEN 40 AND 49 AND status='TIMEOUT';")"
+assert_eq "damaged rows are reported by id, unrecorded values are not" "30 31 32 33 40 41 42" \
+    "$(grep -oP '\[Error\] Job id=\K[0-9]+(?= has an invalid)' "$OUT" | sort -n | paste -sd' ')"
+assert_eq "no raw value of a damaged row is logged" "0" "$(grep -cE 'forged|99999\|' "$OUT")"
+
+# A failed query is not the same as "no jobs".
+DROPPED="$PROJECT_ROOT/data/dropped.db"
+sqlite3 "$DROPPED" "CREATE TABLE services (id INTEGER PRIMARY KEY);"
+(DB_PATH="$DROPPED" START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 exec "$PROJECT_ROOT/bin/scheduler.sh") > "$OUT" 2>&1 &
+SCHED_PID=$!
+for ((i = 0; i < 30; i++)); do
+    grep -q 'Outside working hours' "$OUT" && break
+    sleep 1
+done
+kill -TERM "$SCHED_PID"
+wait "$SCHED_PID"
+assert_eq "failed recovery and expiry lookups are reported" "1 1" \
+    "$(grep -c 'Failed to look up jobs to recover' "$OUT") $(grep -m1 -c 'Failed to look up stale jobs' "$OUT")"
+[ "$FAIL" -eq 0 ] || cat "$OUT"
+kill "$VICTIM1" "$VICTIM2" 2>/dev/null
+
 # --- Cleanup ---
 cleanup_test_db "$TEST_DB"
 

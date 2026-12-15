@@ -37,6 +37,10 @@ assert_eq "no extra row inserted" "1" "$ROW_COUNT"
 CURRENT=$(run_current_id)
 assert_eq "run_current_id matches" "$RUN1" "$CURRENT"
 
+# A run id that is not a number never reaches the query.
+run_close "$RUN1 OR 1=1" COMPLETED >/dev/null
+assert_eq "run_close refuses an invalid run id" "1|$RUN1" "$?|$(run_current_id)"
+
 # 4. run_close marks COMPLETED with end timestamp + counts
 $DB_QUERY "INSERT INTO jobs(service_id, run_id, status) VALUES (1, $RUN1, 'COMPLETED'),(2, $RUN1, 'FAILED');"
 run_close "$RUN1" COMPLETED

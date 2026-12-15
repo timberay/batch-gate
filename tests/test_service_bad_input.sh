@@ -26,13 +26,21 @@
 #   B4f  service already RUNNING→ exit 1, "already running", no duplicate row
 #   B4g  cap full (other svc)   → exit 1, "concurrency cap", no INSERT for
 #                                 the targeted service
+#   B4h  failed DB lookup       → exit 1, not reported as "not found"
+#
+# and what the main loop does with bad names that are already in the DB:
+#
+#   B5   the highest-priority services have bad names → they never run and are
+#        reported by id, while the valid service runs once. The project path
+#        contains a space and the working directory holds files whose names
+#        match BG_PIDS[svc-ok] as a glob pattern.
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
 SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"
 
-echo "[Test] --service bad-input contract (B4a–B4g)..."
+echo "[Test] --service bad-input contract (B4a–B4h) and bad names in the DB (B5)..."
 
 # ------------------------------------------------------------------
 # Fresh isolated DB. Single active service "svc-active" plus an
@@ -109,6 +117,10 @@ BAD_INPUTS=(
     'foo bar'                       # space (would split into two args inside SQL string)
     'foo*'                          # glob
     'foo?bar'                       # glob ?
+    '-foo'                          # looks like an option
+    '.foo'                          # hidden file
+    $'foo\n'                        # trailing newline
+    "$(printf '%0255d' 0)"          # its lock file name would be too long
 )
 
 B4B_OK=1
@@ -279,6 +291,66 @@ else
     echo "       output: $OUT"
     FAIL=$((FAIL + 1))
 fi
+
+# ------------------------------------------------------------------
+# B4h: the lookup itself fails (no services table) → not "not found".
+# ------------------------------------------------------------------
+: > "$PROJECT_ROOT/data/empty.db"
+OUT=$(DB_PATH="$PROJECT_ROOT/data/empty.db" "$SCHEDULER" --service "svc-active" 2>&1)
+assert_eq "B4h: failed lookup exits 1" "1" "$?"
+assert_eq "B4h: failed lookup is reported as such" "1 0" \
+    "$(grep -c 'Failed to look up' <<< "$OUT") $(grep -c 'not found in database' <<< "$OUT")"
+
+# ------------------------------------------------------------------
+# B5: bad names already in the DB, a project path with a space, and a
+# working directory with files that match BG_PIDS[svc-ok] as a glob.
+# ------------------------------------------------------------------
+pin_resource_readings
+SPACED="$TMPDIR/my project"
+mkdir -p "$SPACED/data" "$SPACED/cwd"
+cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$SPACED/"
+touch "$SPACED/cwd/"{BG_PIDS,BG_PREV_STATE,BG_LAST_CPU,BG_IDLE_SINCE}s
+export DB_PATH="$SPACED/data/scheduler.db" LOG_DIR="$SPACED/logs"
+sqlite3 -bail "$DB_PATH" < "$SPACED/sql/init_db.sql" >/dev/null || exit 1
+sqlite3 "$DB_PATH" "INSERT INTO services (id, container_name, priority, is_active) VALUES
+    (1, 'svc-ok', 1, 1),
+    (2, 'bad' || char(10) || '1|svc-ok', 90, 1),
+    (3, 'bad|name', 80, 1),
+    (4, '-bad', 70, 1),
+    (5, 'bad' || char(10), 60, 1),
+    (6, 'bad' || char(0) || 'name', 50, 1),
+    (7, x'626164', 40, 1),
+    (8, '$(printf '%0255d' 0)', 30, 1),
+    (9, '../bad', 20, 0);"
+
+OUT="$TMPDIR/b5.log"
+(cd "$SPACED/cwd" && START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 MAX_CONCURRENT_JOBS=3 \
+    KILL_GRACE_SEC=0 JOB_IDLE_TIMEOUT=0 exec ../bin/scheduler.sh) > "$OUT" 2>&1 &
+SCHED_PID=$!
+# Three idle iterations after the last job show that nothing more happens.
+for ((i = 0; i < 60; i++)); do
+    [ "$(grep -c 'services completed for this window session' "$OUT")" -ge 3 ] && break
+    kill -0 "$SCHED_PID" 2>/dev/null || break
+    sleep 1
+done
+kill -TERM "$SCHED_PID" 2>/dev/null
+wait "$SCHED_PID" 2>/dev/null
+
+assert_eq "B5: only the valid service ran, once" "1|COMPLETED" \
+    "$("$DB_QUERY" "SELECT service_id, status FROM jobs;")"
+assert_eq "B5: one run, which counts the bad services but not as completed" "COMPLETED|1|8" \
+    "$("$DB_QUERY" "SELECT status, completed_count, total_services FROM runs;")"
+assert_eq "B5: the job was reaped exactly once" "1" "$(grep -c 'Process finished: svc-ok ' "$OUT")"
+assert_eq "B5: no lock file for a bad name" "scheduler.db.svc.svc-ok.lock" \
+    "$(cd "$SPACED/data" && echo *.svc.*)"
+assert_eq "B5: every active bad service is reported by id" "yes" \
+    "$(grep -q '\[Error\].*invalid name.*: 2 3 4 5 6 7 8\.' "$OUT" && echo yes || echo no)"
+assert_eq "B5: no bad name reaches the log" "0" "$(grep -cE 'bad|0{50}' "$OUT")"
+assert_eq "B5: completion is not claimed for all services" "0" "$(grep -c 'All active services completed' "$OUT")"
+(cd "$SPACED/cwd" && ../bin/scheduler.sh --service svc-ok) >/dev/null 2>&1
+assert_eq "B5: --service works from a path with a space" "0" "$?"
+[ "$FAIL" -eq 0 ] || cat "$OUT"
+export DB_PATH="$TEST_DB"
 
 # Final teardown — drop the synthetic cap-filler row, kill any stray test
 # artifacts, and wipe the test DB.
