@@ -25,9 +25,9 @@ export PROJECT_ROOT
 # exist yet is fine when the directories above it pass.
 # db_query.sh runs this for every query, so each component is looked at once.
 require_trusted() {
-    local path item parent record uid mode kind expected problem fix
+    local path item parent record uid mode kind expected problem fix missing
     local -A targets=() info=()
-    local -a items=()
+    local -a items=() errors=()
 
     # List every component once.
     for path in "$@"; do
@@ -45,11 +45,33 @@ require_trusted() {
         done
     done
 
-    # Each record is "UID HEXMODE NAME".
+    # Each record is "UID HEXMODE NAME". The last one holds the error messages.
+    missing=${#items[@]}
     while IFS= read -r -d '' record; do
+        if [[ "$record" == "errors "* ]]; then
+            mapfile -t errors <<< "${record#errors }"
+            continue
+        fi
         item="${record#* }"
         info["${item#* }"]="${record%% *} ${item%% *}"
-    done < <(stat --printf '%u %f %n\0' -- "${items[@]}" 2>/dev/null)
+        missing=$((missing - 1))
+    done < <({ record="$(LC_ALL=C stat --printf '%u %f %n\0' -- "${items[@]}" 2>&1 >&3 3>&-)"; } 3>&1
+        printf 'errors %s\0' "$record")
+
+    # A path counts as missing only if stat said so. Asking again would not do:
+    # SQLite creates and removes -wal and -shm all the time.
+    problem=""
+    for record in "${errors[@]}"; do
+        if [[ "$record" == *": No such file or directory" ]]; then
+            missing=$((missing - 1))
+        elif [ -n "$record" ]; then
+            problem="$record"
+        fi
+    done
+    if [ "$missing" -ne 0 ] || [ -n "$problem" ]; then
+        echo "[Error] Refusing to start: a path cannot be checked (${problem:-stat gave no reason}). See \"File Permissions\" in README.md." >&2
+        return 1
+    fi
 
     for item in "${items[@]}"; do
         record="${info["$item"]}"
@@ -58,9 +80,6 @@ require_trusted() {
         fix=""
         kind="missing"
         mode=0
-        # A missing file is not looked up again: SQLite creates and removes
-        # -wal and -shm all the time, and once the directories above pass,
-        # nobody else can have put it there.
         if [ "$record" != "missing" ]; then
             uid="${record% *}"
             mode=$((16#${record#* }))
@@ -73,7 +92,7 @@ require_trusted() {
         fi
 
         if [ "$kind" = "missing" ]; then
-            [ "$item" = "/" ] && problem="cannot be checked"
+            : # fine if the directories above pass
         elif [ "$kind" = "symbolic link" ]; then
             problem="is a symbolic link; use the real path"
         elif [ "$uid" -ne "$EUID" ] && [ "$uid" -ne 0 ]; then

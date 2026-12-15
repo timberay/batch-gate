@@ -136,6 +136,33 @@ assert_eq "private project in a sticky shared directory: common.sh runs" "yes" "
 rm -f "$TMPDIR/common_was_run"
 ROOT="$INSTALL"
 
+# The same must hold if one path above common.sh cannot be looked up.
+check_find() { # PATH (below $INSTALL)
+    fresh_install
+    echo "touch '$TMPDIR/common_was_run'" > "$INSTALL/bin/common.sh"
+    rm "$FAKE_BIN/find"
+    cat > "$FAKE_BIN/find" <<FIND
+#!/bin/bash
+for arg; do
+    if [ "\$arg" = "$INSTALL$1" ]; then
+        echo "find: '\$arg': Input/output error" >&2
+    else
+        args+=("\$arg")
+    fi
+done
+/usr/bin/find "\${args[@]}"
+exit 1
+FIND
+    chmod +x "$FAKE_BIN/find"
+    refused "find cannot look up ${1:-project root}" "Refusing to start"
+    assert_eq "find cannot look up ${1:-project root}: common.sh did not run" "no" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
+    rm -f "$TMPDIR/common_was_run" "$FAKE_BIN/find"
+    ln -s /usr/bin/find "$FAKE_BIN/find"
+}
+check_find /bin/common.sh
+check_find /bin
+check_find ""
+
 echo "=== 4. Symbolic links ==="
 check_link() { # PATH: replace it with a link to the real thing
     fresh_install
@@ -182,6 +209,36 @@ check_owner data/scheduler.db
 fresh_install
 printf '#!/bin/bash\nexit 1\n' > "$FAKE_BIN/stat"
 refused "owner and mode unavailable" "cannot be checked"
+# A lookup that fails for one path only must not pass for "does not exist".
+check_lookup() { # PATH (below $INSTALL), what stat says about it
+    fresh_install
+    cat > "$FAKE_BIN/stat" <<STAT
+#!/bin/bash
+for arg; do
+    if [ "\$arg" = "$INSTALL$1" ]; then
+        [ -z "$2" ] || echo "stat: cannot stat '\$arg': $2" >&2
+        failed=1
+    else
+        args+=("\$arg")
+    fi
+done
+/usr/bin/stat "\${args[@]}" && [ -z "\$failed" ]
+STAT
+    refused "lookup of ${1:-project root} fails (${2:-no message})" "cannot be checked"
+}
+check_lookup /.env "Input/output error"
+check_lookup /.env ""
+check_lookup /data/scheduler.db "Input/output error"
+check_lookup /data/scheduler.db-wal "Permission denied"
+check_lookup /data "Input/output error"
+check_lookup "" "Input/output error"
+rm "$FAKE_BIN/stat"; ln -s /usr/bin/stat "$FAKE_BIN/stat"
+fresh_install
+accepted "no -wal, -shm or -journal file"
+fresh_install
+rm "$INSTALL/.env"
+accepted "no .env"
+rm "$FAKE_BIN/stat"
 # SQLite creates and removes -wal and -shm while other scripts run the check.
 fresh_install
 cat > "$FAKE_BIN/stat" <<STAT
@@ -190,6 +247,7 @@ rm -f "$INSTALL/data/scheduler.db-wal"
 /usr/bin/stat "\$@"
 touch "$INSTALL/data/scheduler.db-wal"
 STAT
+chmod +x "$FAKE_BIN/stat"
 accepted "a -wal file that appears during the check"
 rm "$FAKE_BIN/stat"; ln -s /usr/bin/stat "$FAKE_BIN/stat"
 fresh_install

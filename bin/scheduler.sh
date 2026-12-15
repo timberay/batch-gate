@@ -17,6 +17,7 @@ check_common_sh() {
     done
     paths+=("/")
     # One letter per path: Private dir, File, Dir, Shared dir, X = not trusted.
+    # A path that find cannot look up gets none, so the letters are counted.
     kinds="$(find "${paths[@]}" -maxdepth 0 \( \
         -type d -uid "$EUID" ! -perm /077 -printf P \
         -o ! -uid "$EUID" ! -uid 0 -printf X \
@@ -25,7 +26,7 @@ check_common_sh() {
         -o -type d -perm -1000 -printf S \
         -o -printf X \))"
     kinds="${kinds//PS/PP}"
-    [[ "$kinds" =~ ^F[PD]+$ ]] && return 0
+    [[ "$kinds" =~ ^F[PD]+$ ]] && [ "${#kinds}" -eq "${#paths[@]}" ] && return 0
     kinds="${kinds%%[XS]*}"
     printf '[Error] Refusing to start: %q must be owned by you or root, not be a symbolic link and not be writable by group or others. See "File Permissions" in README.md.\n' "${paths[${#kinds}]:-$1}" >&2
     return 1
