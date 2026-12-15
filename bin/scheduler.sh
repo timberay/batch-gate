@@ -501,38 +501,30 @@ if [[ "$1" != "--no-run" ]]; then
         exit 0
     fi
 
-    # Refuse the current CLI command if a live scheduler instance is detected
-    # via the per-DB lock file's PID + /proc cmdline check. Used by --init
-    # and --purge-all to prevent the operator from racing the main loop:
-    # both commands run in a SEPARATE process and intentionally do NOT
-    # acquire the advisory flock (the lock is held by the main loop for its
-    # entire lifetime). If the main loop is active, mutating the DB from
-    # here would NOT stop the loop's background children — they'd keep
-    # churning, get reaped into a now-stale run, and the loop's next
-    # iteration would open a fresh run and may re-dispatch services whose
-    # old jobs are still in flight.
-    #
-    # Conservative on purpose — false-positive refusal is worse than false
-    # negative, so we only refuse when the PID is alive AND its
-    # /proc/<pid>/cmdline contains 'scheduler'. Stale lock files (dead PID,
-    # or PID recycled to an unrelated process) fall through to the normal
-    # command path.
-    # Args: $1 = command name (e.g., "--init") for the diagnostic.
-    # Exits 1 with diagnostic if live scheduler detected; returns 0 otherwise.
-    refuse_if_live_scheduler() {
-        local CMD="$1"
-        local LOCK_FILE="${DB_PATH}.lock"
-        [ -s "$LOCK_FILE" ] || return 0
-        local LIVE_PID
-        LIVE_PID=$(head -1 "$LOCK_FILE" 2>/dev/null)
-        [[ "$LIVE_PID" =~ ^[0-9]+$ ]] && [ "$LIVE_PID" -gt 1 ] && kill -0 "$LIVE_PID" 2>/dev/null || return 0
-        local CMDLINE=""
-        [ -r "/proc/$LIVE_PID/cmdline" ] && CMDLINE=$(tr '\0' ' ' < "/proc/$LIVE_PID/cmdline" 2>/dev/null)
-        echo "$CMDLINE" | grep -qi "scheduler" || return 0
-        echo "[Error] $CMD refused: a scheduler instance is running (PID=$LIVE_PID, lock=$LOCK_FILE)." >&2
-        echo "[Error] Send SIGTERM to that PID first — its shutdown trap drains in-flight jobs and closes the open run cleanly." >&2
-        echo "[Error]   kill -TERM $LIVE_PID" >&2
-        exit 1
+    # --- Single-instance lock (advisory flock) ---
+    # Taken by the main loop, --init and --purge-all, and held until the
+    # process exits. Two main loops would race recovery logic and SIGKILL each
+    # other's tracked PIDs. Changing runs and jobs under an active main loop
+    # would not stop its background jobs, and its next iteration would open a
+    # fresh run and dispatch the same services again.
+    # The lock is per-DB so isolated test DBs do not collide with the
+    # production scheduler. flock is bound to the file descriptor's lifetime,
+    # so crashes also release it.
+    # Args: $1 = what is refused if the lock is taken, for the diagnostic.
+    acquire_scheduler_lock() {
+        local LOCK_FILE="${DB_PATH}.lock" OTHER_PID
+        exec {SCHEDULER_LOCK_FD}>>"$LOCK_FILE" || {
+            echo "[Error] Failed to open lock file: $LOCK_FILE" >&2
+            exit 1
+        }
+        if ! flock -n "$SCHEDULER_LOCK_FD"; then
+            OTHER_PID=$(head -1 "$LOCK_FILE" 2>/dev/null)
+            echo "[Error] $1 refused: another scheduler instance is already running (PID=${OTHER_PID:-unknown}, lock=$LOCK_FILE)." >&2
+            exit 1
+        fi
+        # Record our PID for diagnostics only. Truncates via a separate FD; the
+        # advisory lock is on the inode, so write-truncation does not break it.
+        printf '%s\n' "$$" >"$LOCK_FILE"
     }
 
     # Handle --init argument — non-destructive: closes current run only.
@@ -540,29 +532,36 @@ if [[ "$1" != "--no-run" ]]; then
     # ORPHANED so `--status` immediately reflects a coherent picture
     # (instead of waiting for the next scheduler boot's recovery sweep).
     if [[ "$1" == "--init" ]]; then
-        refuse_if_live_scheduler "--init"
+        acquire_scheduler_lock "--init"
 
         log "Aborting in-flight run (if any). History preserved."
-        OPEN_RUN=$("$DB_QUERY" "SELECT id FROM runs WHERE status='RUNNING' ORDER BY id DESC LIMIT 1;")
+        if ! OPEN_RUN=$("$DB_QUERY" "SELECT id FROM runs WHERE status='RUNNING' ORDER BY id DESC LIMIT 1;"); then
+            log "[Error] --init failed: cannot look up the open run."
+            exit 1
+        fi
         if [ -n "$OPEN_RUN" ]; then
-            RUNNING_JOBS=$("$DB_QUERY" "SELECT count(*) FROM jobs WHERE run_id=$OPEN_RUN AND status='RUNNING';")
-            if [ "$RUNNING_JOBS" -gt 0 ]; then
-                log "[Warning] $RUNNING_JOBS jobs in run #$OPEN_RUN are still RUNNING in the DB."
-                log "Marking them ORPHANED so --status reflects a coherent state immediately."
-                # Mark stale RUNNING rows ORPHANED. No kill is issued from
-                # --init: we have already verified no live scheduler is
-                # tracking these PIDs (lock check above), and blindly
-                # signalling recorded PIDs from a separate process risks
-                # killing recycled-PID workloads. The next scheduler boot's
-                # recovery sweep will reconcile any genuinely live PIDs via
-                # (PID, starttime) identity verification.
-                "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN',
-                           end_time=datetime('now','localtime'),
-                           duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                           message='Aborted by --init'
-                           WHERE run_id=$OPEN_RUN AND status='RUNNING';"
+            # Mark stale RUNNING rows ORPHANED. No kill is issued from
+            # --init: blindly signalling recorded PIDs from a separate
+            # process risks killing recycled-PID workloads. The next
+            # scheduler boot's recovery sweep will reconcile any genuinely
+            # live PIDs via (PID, starttime) identity verification.
+            # One line, so that sqlite3 skips COMMIT after an error and the
+            # whole change is undone.
+            if ! RUNNING_JOBS=$("$DB_QUERY" "BEGIN IMMEDIATE; \
+UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN', \
+end_time=datetime('now','localtime'), \
+duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), \
+message='Aborted by --init' \
+WHERE run_id=$OPEN_RUN AND status='RUNNING'; \
+SELECT changes(); \
+UPDATE runs SET status='ABORTED', ended_at=datetime('now','localtime') WHERE id=$OPEN_RUN; \
+COMMIT;"); then
+                log "[Error] --init failed: run #$OPEN_RUN and its jobs were not changed."
+                exit 1
             fi
-            "$DB_QUERY" "UPDATE runs SET status='ABORTED', ended_at=datetime('now','localtime') WHERE id=$OPEN_RUN;"
+            if [ "$RUNNING_JOBS" -gt 0 ]; then
+                log "[Warning] $RUNNING_JOBS jobs in run #$OPEN_RUN were still RUNNING in the DB. Marked them ORPHANED."
+            fi
             log "Run #$OPEN_RUN marked ABORTED."
         else
             log "No in-flight run to abort."
@@ -572,15 +571,17 @@ if [[ "$1" != "--no-run" ]]; then
 
     # Handle --purge-all argument — total wipe (was the old --init behavior).
     # Use this only when you genuinely want to discard ALL history.
-    # Refuses while a live scheduler is running on the same DB: wiping the
-    # tables out from under an active main loop would let it open a fresh
-    # run on the next iteration and re-dispatch every service (the per-
-    # service NOT EXISTS guard at INSERT time can't help — the rows it
-    # checks are precisely what we just deleted). Same detection as --init.
+    # Needs the scheduler lock: the per-service NOT EXISTS guard at INSERT time
+    # can't stop an active main loop from dispatching every service again — the
+    # rows it checks are precisely what we just deleted.
     if [[ "$1" == "--purge-all" ]]; then
-        refuse_if_live_scheduler "--purge-all"
+        acquire_scheduler_lock "--purge-all"
         log "[Warning] --purge-all: deleting ALL jobs and runs. This cannot be undone."
-        "$DB_QUERY" "DELETE FROM jobs; DELETE FROM runs;"
+        # One line, so that sqlite3 skips COMMIT after an error.
+        if ! "$DB_QUERY" "BEGIN IMMEDIATE; DELETE FROM jobs; DELETE FROM runs; COMMIT;"; then
+            log "[Error] --purge-all failed. Nothing was deleted."
+            exit 1
+        fi
         log "All jobs and runs cleared. Services table preserved (configuration is not history)."
         exit 0
     fi
@@ -686,27 +687,7 @@ COMMIT;") || JOB_ID=""
         exit $REAP_EXIT
     fi
 
-    # --- Single-instance lock (advisory flock) ---
-    # Prevents two scheduler main-loops from running against the same DB.
-    # Without this, parallel instances would race recovery logic and
-    # SIGKILL each other's tracked PIDs (critical issue #5 of the
-    # kill-path review). The lock is per-DB so isolated test DBs do
-    # not collide with the production scheduler.
-    # The lock is released automatically when this process exits — flock
-    # is bound to the file descriptor's lifetime, so crashes also release.
-    LOCK_FILE="${DB_PATH}.lock"
-    exec {SCHEDULER_LOCK_FD}>>"$LOCK_FILE" || {
-        echo "[Error] Failed to open lock file: $LOCK_FILE" >&2
-        exit 1
-    }
-    if ! flock -n "$SCHEDULER_LOCK_FD"; then
-        OTHER_PID=$(head -1 "$LOCK_FILE" 2>/dev/null)
-        echo "[Error] Another scheduler instance is already running (PID=${OTHER_PID:-unknown}, lock=$LOCK_FILE). Refusing to start." >&2
-        exit 1
-    fi
-    # Record our PID for diagnostics. Truncates via a separate FD; the
-    # advisory lock is on the inode, so write-truncation does not break it.
-    printf '%s\n' "$$" >"$LOCK_FILE"
+    acquire_scheduler_lock "Start"
 
     log "Resource-Aware Orchestrator Started."
 

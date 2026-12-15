@@ -175,14 +175,15 @@ job rows in that run to `ORPHANED` (with message `'Aborted by --init'`) so
 next scheduler boot's recovery sweep. Past runs and their job rows are
 preserved.
 
-If the scheduler's main loop is currently running on the same DB, `--init`
-refuses with a non-zero exit and an actionable diagnostic pointing you at
-`kill -TERM <pid>` — the running scheduler's shutdown trap is the only path
-that can safely drain its in-flight background processes (a separate
-`--init` invocation has no IPC into the live BG_PIDS table). Detection
-reads the lock file PID and verifies its `/proc/<pid>/cmdline` matches
-`scheduler`, so stale lock files (dead PID, or PID recycled to an
-unrelated process) fall through to the normal abort path.
+`--init` takes the same lock as the scheduler (`<database file>.lock`) and holds it
+until it finishes. If the scheduler is running on the same DB, `--init` refuses with a
+non-zero exit and changes nothing, so stop the scheduler first. The PID in the message
+comes from the lock file and is only a hint; a leftover lock file that nobody holds does
+not block the command. Jobs left behind by a crashed scheduler also hold the lock until
+they end.
+
+If the change fails halfway, it is undone as a whole and the command exits with a
+non-zero code.
 
 ```bash
 ./bin/scheduler.sh --init
@@ -193,13 +194,9 @@ Total wipe of all runs and jobs (services config preserved). Use this only when
 you genuinely want to discard all history. The previous destructive `--init`
 behavior was renamed to this flag in v1.1.
 
-Like `--init`, `--purge-all` refuses if a live scheduler is running on the
-same DB (lock file PID + `/proc/<pid>/cmdline` check) — wiping the tables
-out from under an active main loop would let it open a fresh run on the
-next iteration and re-dispatch every service, since the per-service
-NOT EXISTS guard at INSERT time can't help when the rows it checks are
-exactly what was just deleted. Stop the live instance first
-(`kill -TERM <pid>`) and then run `--purge-all`.
+Like `--init`, `--purge-all` holds the scheduler's lock, refuses while the scheduler is
+running, and either deletes everything or nothing. Stop the scheduler first: a running
+one would open a fresh run and dispatch every service again.
 
 ```bash
 ./bin/scheduler.sh --purge-all
@@ -324,7 +321,7 @@ You can also run a single game:
 # Command Options
 ./tests/test_init_option.sh                  # Check the run-abort behavior of --init (and --purge-all wipe path)
 ./tests/test_init_with_in_flight.sh          # Check --init refuses while a live scheduler is running, sweeps stale RUNNING to ORPHANED when proceeding
-./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running (same detection as --init), proceeds past stale lock files
+./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running and proceeds past stale lock files; --init and --purge-all refuse while the lock is held without a PID and undo a failed change
 ./tests/test_service_option.sh               # Check if running one box right away works
 ./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING

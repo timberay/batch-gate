@@ -2,9 +2,7 @@
 #
 # tests/test_purge_with_in_flight.sh
 #
-# --purge-all must be SAFE in the presence of a live scheduler. Same hazard
-# as --init had pre-f925e0d: --purge-all bypasses the advisory flock, and
-# wiping `jobs`/`runs` out from under an active main loop would let it
+# --purge-all must be SAFE in the presence of a live scheduler: wiping `jobs`/`runs` out from under an active main loop would let it
 # open a fresh run on the next iteration and re-dispatch every service.
 # The per-service NOT EXISTS guard at INSERT time can't help here — the
 # rows it checks are precisely what we just deleted.
@@ -16,6 +14,10 @@
 #                       wipes everything, services table untouched.
 #   PA2' (STALE LOCK):  lock file points to a dead PID → falls through to wipe.
 #   PA3 (NO-OP):        no live scheduler, empty DB → benign wipe, exit 0.
+#   PA4 (EMPTY RECORD): lock held but no PID recorded → --init and --purge-all
+#                       both refuse and leave all rows intact.
+#   PA5 (ROLLBACK):     an error halfway → both fail and undo every change.
+#   PA6 (HOLD):         --purge-all holds the lock until its change is done.
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
@@ -88,9 +90,7 @@ echo "$PURGE_OUT" | grep -q "PID=$LIVE" \
     && { PASS=$((PASS+1)); echo "[Pass] PA1: diagnostic references live PID=$LIVE"; } \
     || { FAIL=$((FAIL+1)); echo "[Fail] PA1: diagnostic missing live PID (got: $PURGE_OUT)"; }
 
-echo "$PURGE_OUT" | grep -q "kill -TERM" \
-    && { PASS=$((PASS+1)); echo "[Pass] PA1: diagnostic suggests kill -TERM remediation"; } \
-    || { FAIL=$((FAIL+1)); echo "[Fail] PA1: diagnostic missing 'kill -TERM' (got: $PURGE_OUT)"; }
+assert_eq "PA1: diagnostic does not suggest killing the recorded PID" "0" "$(grep -c "kill" <<< "$PURGE_OUT")"
 
 assert_eq "PA1: runs row count unchanged (no deletion happened)" "$PRE_RUNS" "$POST_RUNS"
 assert_eq "PA1: jobs row count unchanged (no deletion happened)" "$PRE_JOBS" "$POST_JOBS"
@@ -138,9 +138,8 @@ TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('pa-svc-d',1);"
 
 # Plant a lock file with a recycled-but-dead PID: spawn a no-op child,
-# wait it out so its PID is freed, then write that PID into the lock.
-# refuse_if_live_scheduler's `kill -0` should fail on it and the call falls
-# through to the wipe path.
+# wait it out so its PID is freed, then write that PID into the lock. Nobody
+# holds the lock itself, so the wipe goes ahead.
 sleep 0 & STALE=$!; wait $STALE 2>/dev/null
 echo "$STALE" > "${TEST_DB}.lock"
 if kill -0 "$STALE" 2>/dev/null; then
@@ -179,5 +178,88 @@ echo "$PURGE_OUT" | grep -qi "deleting ALL" \
     || { FAIL=$((FAIL+1)); echo "[Fail] PA3: wipe warning missing"; }
 
 cleanup_test_db "$TEST_DB"
+rm -f "${TEST_DB}.lock"
+
+# One open run with one RUNNING job, for PA4 to PA6.
+seed_running_state() {
+    $DB_QUERY "INSERT INTO services(container_name) VALUES ('pa-svc-e');
+INSERT INTO runs(started_at, status, triggered_by, total_services) VALUES (datetime('now','localtime'), 'RUNNING', 'auto', 1);
+INSERT INTO jobs(service_id, run_id, status, start_time) VALUES (1, 1, 'RUNNING', datetime('now','localtime'));"
+}
+dump_rows() { $DB_QUERY "SELECT * FROM runs; SELECT * FROM jobs;"; }
+
+# --------------------------------------------------------------------
+# PA4: REFUSE — the lock is held but the lock file records no PID
+# --------------------------------------------------------------------
+echo ""
+echo "--- PA4: REFUSE (lock held, empty lock file) ---"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
+seed_running_state
+BEFORE=$(dump_rows)
+exec {HELD_FD}>"${TEST_DB}.lock"
+flock -n "$HELD_FD"
+
+for cmd in --init --purge-all; do
+    OUT=$("$SCHEDULER" "$cmd" 2>&1)
+    assert_eq "PA4: $cmd exits 1" "1" "$?"
+    assert_eq "PA4: $cmd says refused" "1" "$(grep -c -e "$cmd refused" <<< "$OUT")"
+    assert_eq "PA4: $cmd leaves all rows intact" "$BEFORE" "$(dump_rows)"
+done
+
+exec {HELD_FD}>&-
+cleanup_test_db "$TEST_DB"
+rm -f "${TEST_DB}.lock"
+
+# --------------------------------------------------------------------
+# PA5: ROLLBACK — the runs table rejects the change after jobs was changed
+# --------------------------------------------------------------------
+echo ""
+echo "--- PA5: ROLLBACK (error halfway) ---"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
+seed_running_state
+$DB_QUERY "CREATE TRIGGER no_update BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT, 'injected'); END;
+CREATE TRIGGER no_delete BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'injected'); END;"
+BEFORE=$(dump_rows)
+
+for cmd in --init --purge-all; do
+    OUT=$("$SCHEDULER" "$cmd" 2>&1)
+    assert_eq "PA5: $cmd exits 1" "1" "$?"
+    assert_eq "PA5: $cmd does not report success" "0" "$(grep -cE "marked ABORTED|cleared" <<< "$OUT")"
+    assert_eq "PA5: $cmd undoes every change" "$BEFORE" "$(dump_rows)"
+done
+
+cleanup_test_db "$TEST_DB"
+rm -f "${TEST_DB}.lock"
+
+# --------------------------------------------------------------------
+# PA6: HOLD — while --purge-all waits for the DB, the lock is taken
+# --------------------------------------------------------------------
+echo ""
+echo "--- PA6: HOLD (lock kept until the change is done) ---"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
+seed_running_state
+coproc WRITER { sqlite3 "$TEST_DB"; }
+WRITER_JOB=$WRITER_PID
+echo "BEGIN IMMEDIATE; SELECT 'locked';" >&"${WRITER[1]}"
+read -r -t 5 <&"${WRITER[0]}"
+
+"$SCHEDULER" --purge-all >/dev/null 2>&1 &
+PURGE_PID=$!
+deadline=$(( $(date +%s) + 5 ))
+while [ ! -s "${TEST_DB}.lock" ] && [ "$(date +%s)" -lt $deadline ]; do sleep 0.1; done
+flock -n "${TEST_DB}.lock" true
+assert_eq "PA6: lock is held during the change" "1" "$?"
+assert_eq "PA6: rows are still there at that point" "1" "$($DB_QUERY "SELECT COUNT(*) FROM jobs;")"
+
+printf '%s\n' "ROLLBACK;" ".quit" >&"${WRITER[1]}"
+wait "$WRITER_JOB" 2>/dev/null
+wait "$PURGE_PID"
+assert_eq "PA6: --purge-all finishes" "0" "$?"
+assert_eq "PA6: jobs wiped" "0" "$($DB_QUERY "SELECT COUNT(*) FROM jobs;")"
+flock -n "${TEST_DB}.lock" true
+assert_eq "PA6: lock is released afterwards" "0" "$?"
+
+cleanup_test_db "$TEST_DB"
+rm -f "${TEST_DB}.lock"
 
 print_test_summary
