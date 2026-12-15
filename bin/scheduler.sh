@@ -3,13 +3,35 @@
 # bin/scheduler.sh
 # Resource-Aware Orchestrator Main Script
 
-# Do not execute a common.sh that another local user could have changed.
-# common.sh checks everything else and fails if it cannot be trusted.
-COMMON_SH="$(dirname "${BASH_SOURCE[0]}")/common.sh"
-if [ -z "$(find "$COMMON_SH" -maxdepth 0 -type f \( -uid "$EUID" -o -uid 0 \) ! -perm /022)" ]; then
-    echo "[Error] Refusing to start: $COMMON_SH must be a regular file owned by you or root and not writable by group or others. See \"File Permissions\" in README.md." >&2
-    exit 1
-fi
+# Before executing common.sh, check it and every directory above it by the rules
+# of require_trusted in common.sh: owned by us or root, no symbolic link, not
+# writable by group or others, and a sticky shared directory such as /tmp only
+# right above a private one. Once all of them pass, no other account can swap
+# the file between this check and "source", so nothing more is needed.
+check_common_sh() {
+    local path="$1" kinds
+    local -a paths=()
+    while [ -n "$path" ]; do
+        paths+=("$path")
+        path="${path%/*}"
+    done
+    paths+=("/")
+    # One letter per path: Private dir, File, Dir, Shared dir, X = not trusted.
+    kinds="$(find "${paths[@]}" -maxdepth 0 \( \
+        -type d -uid "$EUID" ! -perm /077 -printf P \
+        -o ! -uid "$EUID" ! -uid 0 -printf X \
+        -o -type f ! -perm /022 -printf F \
+        -o -type d ! -perm /022 -printf D \
+        -o -type d -perm -1000 -printf S \
+        -o -printf X \))"
+    kinds="${kinds//PS/PP}"
+    [[ "$kinds" =~ ^F[PD]+$ ]] && return 0
+    kinds="${kinds%%[XS]*}"
+    printf '[Error] Refusing to start: %q must be owned by you or root, not be a symbolic link and not be writable by group or others. See "File Permissions" in README.md.\n' "${paths[${#kinds}]:-$1}" >&2
+    return 1
+}
+COMMON_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+check_common_sh "$COMMON_SH" || exit 1
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
 

@@ -86,7 +86,7 @@ check_mode() { # MODE PATH
     fresh_install
     touch "$INSTALL/data/scheduler.db-wal"
     chmod "$1" "$INSTALL/$2"
-    refused "mode $1 on ${2:-project root}" "chmod "
+    refused "mode $1 on ${2:-project root}" "writable by group or others"
 }
 check_mode 775 ""
 check_mode 777 bin
@@ -107,6 +107,34 @@ echo "touch '$TMPDIR/common_was_run'" >> "$INSTALL/bin/common.sh"
 chmod 664 "$INSTALL/bin/common.sh"
 refused "mode 664 on bin/common.sh" "common.sh"
 assert_eq "its content did not run" "no" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
+
+echo "=== 3b. A common.sh swapped in through a writable parent is not executed ==="
+# The file itself looks fine (our owner, mode 600); only a directory above it
+# lets another account put it there.
+check_parent() { # DESC, commands that loosen a directory
+    fresh_install
+    cp -r "$INSTALL" "$SHARED/install"
+    echo "touch '$TMPDIR/common_was_run'" > "$SHARED/install/bin/common.sh"
+    ROOT="$SHARED/install"
+    eval "$2"
+    refused "$1" "Refusing to start: $3 "
+    assert_eq "$1: the swapped common.sh did not run" "no" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
+    rm -f "$TMPDIR/common_was_run"
+    ROOT="$INSTALL"
+}
+check_parent "bin/ writable by group" 'chmod 775 "$ROOT/bin"' "$SHARED/install/bin"
+check_parent "project root writable by others" 'chmod 702 "$ROOT"' "$SHARED/install"
+check_parent "directory above the project writable by group" 'chmod 775 "$SHARED"' "$SHARED"
+check_parent "directory above the project writable by others" 'chmod 777 "$SHARED"' "$SHARED"
+check_parent "open project directly in a sticky shared directory" 'chmod 755 "$ROOT"' "$SHARED"
+fresh_install
+cp -r "$INSTALL" "$SHARED/install"
+echo "touch '$TMPDIR/common_was_run'" > "$SHARED/install/bin/common.sh"
+ROOT="$SHARED/install"
+run db_query
+assert_eq "private project in a sticky shared directory: common.sh runs" "yes" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
+rm -f "$TMPDIR/common_was_run"
+ROOT="$INSTALL"
 
 echo "=== 4. Symbolic links ==="
 check_link() { # PATH: replace it with a link to the real thing

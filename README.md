@@ -119,6 +119,9 @@ A shared directory such as `/tmp` is accepted only above an existing private dir
 (mode `700`) of the same account. Some systems make `/var/log` group-writable, so a
 `LOG_DIR` below it is refused there.
 
+A script cannot detect that it was itself replaced, so install it from a source you
+trust into a directory that only you (or root) can change.
+
 The helper never changes existing permissions. If it refuses to start after an upgrade,
 or because files were created with `umask 002`, fix them yourself in the project directory:
 ```bash
