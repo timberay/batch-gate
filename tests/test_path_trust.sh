@@ -1,0 +1,209 @@
+#!/bin/bash
+
+# tests/test_path_trust.sh
+# Checks that every entry point refuses to run, and changes nothing, when
+# another local user could modify the code, .env, database or directories.
+
+source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
+
+INSTALL="$TMPDIR/install"
+SHARED="$TMPDIR/shared"
+ERR="$TMPDIR/stderr"
+INSTALL_CALLS="$TMPDIR/install_calls"
+
+# All system tools except iostat, so an entry point that gets past the checks
+# would call the (recording) installer.
+FAKE_BIN="$TMPDIR/fake_bin"
+mkdir "$FAKE_BIN"
+ln -s /usr/bin/* "$FAKE_BIN/" 2>/dev/null
+rm -f "$FAKE_BIN"/{iostat,sudo,apt-get,dnf,yum,pacman,zypper,apk}
+for tool in apt-get sudo; do
+    printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$INSTALL_CALLS" > "$FAKE_BIN/$tool"
+    chmod +x "$FAKE_BIN/$tool"
+done
+
+fresh_install() {
+    rm -rf "$INSTALL" "$SHARED" "$INSTALL_CALLS"
+    mkdir -p "$INSTALL/data" "$INSTALL/logs"
+    cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$INSTALL/"
+    echo "RESOURCE_THRESHOLD=55" > "$INSTALL/.env"
+    sqlite3 "$INSTALL/data/scheduler.db" < "$PROJECT_ROOT/sql/init_db.sql" >/dev/null
+    mkdir "$SHARED" && chmod 1777 "$SHARED"
+}
+
+# Paths, types, modes, sizes, mtimes and link targets of everything.
+state() { find "$INSTALL" "$SHARED" -printf '%p %y %m %s %T@ %l\n' | sort; }
+
+# run NAME [VAR=VALUE...]: run one entry point with the install's own paths.
+run() {
+    local name=$1
+    shift
+    local -a cmd=("$ROOT/bin/$name.sh")
+    case "$name" in
+        db_query) cmd+=("INSERT INTO services (container_name) VALUES ('svc');") ;;
+        scheduler) cmd+=(--init) ;;
+    esac
+    env -u DB_PATH -u LOG_DIR PATH="$FAKE_BIN" "$@" timeout 20 bash "${cmd[@]}" >/dev/null 2>>"$ERR"
+}
+
+# refused DESC PATTERN [VAR=VALUE...]: all four entry points must exit 1, say
+# PATTERN, install nothing and leave every file and mode as it was.
+refused() {
+    local desc=$1 pattern=$2 before name codes=""
+    shift 2
+    before=$(state)
+    : > "$ERR"
+    for name in scheduler monitor db_query migrate_db; do
+        run "$name" "$@"
+        codes+="$? "
+    done
+    assert_eq "$desc: all four entry points refuse" "1 1 1 1 " "$codes"
+    assert_eq "$desc: each says why" "4" "$(grep -cE -- "$pattern" "$ERR")"
+    assert_eq "$desc: nothing written, modes unchanged" "" "$(diff <(echo "$before") <(state))"
+    assert_eq "$desc: nothing installed" "no" "$([ -e "$INSTALL_CALLS" ] && echo yes || echo no)"
+}
+
+accepted() { # DESC [VAR=VALUE...]
+    local desc=$1
+    shift
+    : > "$ERR"
+    run db_query "$@"
+    assert_eq "$desc: accepted" "0" "$?"
+}
+
+ROOT="$INSTALL"
+
+echo "=== 1. A private install runs ==="
+fresh_install
+for name in scheduler db_query migrate_db; do
+    accepted_rc=0; run "$name" || accepted_rc=$?
+    assert_eq "$name.sh runs" "0" "$accepted_rc"
+done
+assert_eq "the install attempt is detectable here" "yes" "$([ -s "$INSTALL_CALLS" ] && echo yes || echo no)"
+
+echo "=== 2. Group- or other-writable ==="
+check_mode() { # MODE PATH
+    fresh_install
+    touch "$INSTALL/data/scheduler.db-wal"
+    chmod "$1" "$INSTALL/$2"
+    refused "mode $1 on ${2:-project root}" "chmod "
+}
+check_mode 775 ""
+check_mode 777 bin
+check_mode 664 bin/monitor.sh
+check_mode 775 bin/scheduler.sh
+check_mode 664 .env
+check_mode 602 .env
+assert_eq ".env: the fix is chmod 600" "4" "$(grep -c "Run: chmod 600 $INSTALL/.env" "$ERR")"
+check_mode 1666 .env
+check_mode 775 data
+check_mode 664 data/scheduler.db
+check_mode 606 data/scheduler.db-wal
+check_mode 770 logs
+
+echo "=== 3. A writable common.sh is not executed ==="
+fresh_install
+echo "touch '$TMPDIR/common_was_run'" >> "$INSTALL/bin/common.sh"
+chmod 664 "$INSTALL/bin/common.sh"
+refused "mode 664 on bin/common.sh" "common.sh"
+assert_eq "its content did not run" "no" "$([ -e "$TMPDIR/common_was_run" ] && echo yes || echo no)"
+
+echo "=== 4. Symbolic links ==="
+check_link() { # PATH: replace it with a link to the real thing
+    fresh_install
+    mv "$INSTALL/$1" "$TMPDIR/link_target"
+    ln -s "$TMPDIR/link_target" "$INSTALL/$1"
+    refused "link at $1" "$2"
+    assert_eq "link at $1: chmod is not suggested" "0" "$(grep -c "chmod" "$ERR")"
+    rm -rf "$TMPDIR/link_target"
+}
+check_link .env "symbolic link"
+check_link data "symbolic link"
+check_link data/scheduler.db "symbolic link"
+check_link logs "symbolic link"
+check_link bin/monitor.sh "symbolic link"
+check_link bin/common.sh "common.sh"
+fresh_install
+ln -s "$INSTALL" "$TMPDIR/install_link"
+ROOT="$TMPDIR/install_link"
+refused "project reached through a link" "symbolic link"
+ROOT="$INSTALL"
+
+echo "=== 5. Wrong type ==="
+fresh_install; rm "$INSTALL/.env"; mkdir "$INSTALL/.env"
+refused ".env is a directory" "not a regular file"
+fresh_install; rmdir "$INSTALL/logs"; touch "$INSTALL/logs"
+refused "LOG_DIR is a file" "not a directory"
+
+echo "=== 6. Owned by another account ==="
+# Only root can give files away, so report a different owner instead.
+check_owner() { # PATH
+    fresh_install
+    rm -f "$FAKE_BIN/stat"
+    cat > "$FAKE_BIN/stat" <<STAT
+#!/bin/bash
+/usr/bin/stat "\$@" | sed -z 's|^[0-9]* \([0-9a-f]* $INSTALL/$1\)\$|12345 \1|'
+STAT
+    chmod +x "$FAKE_BIN/stat"
+    refused "foreign owner of $1" "another account"
+    assert_eq "foreign owner of $1: chmod is not suggested" "0" "$(grep -c "chmod" "$ERR")"
+}
+check_owner .env
+check_owner bin
+check_owner data/scheduler.db
+fresh_install
+printf '#!/bin/bash\nexit 1\n' > "$FAKE_BIN/stat"
+refused "owner and mode unavailable" "cannot be checked"
+# SQLite creates and removes -wal and -shm while other scripts run the check.
+fresh_install
+cat > "$FAKE_BIN/stat" <<STAT
+#!/bin/bash
+rm -f "$INSTALL/data/scheduler.db-wal"
+/usr/bin/stat "\$@"
+touch "$INSTALL/data/scheduler.db-wal"
+STAT
+accepted "a -wal file that appears during the check"
+rm "$FAKE_BIN/stat"; ln -s /usr/bin/stat "$FAKE_BIN/stat"
+fresh_install
+rm "$FAKE_BIN/find"
+printf '#!/bin/bash\nexec /usr/bin/find "${@/#%s/12345}"\n' "$EUID" > "$FAKE_BIN/find"
+chmod +x "$FAKE_BIN/find"
+refused "foreign owner of bin/common.sh" "common.sh"
+rm "$FAKE_BIN/find"; ln -s /usr/bin/find "$FAKE_BIN/find"
+
+echo "=== 7. Shared sticky directories ==="
+fresh_install
+cp "$INSTALL/data/scheduler.db" "$SHARED/direct.db"
+refused "database directly in a shared directory" "shared directory" DB_PATH="$SHARED/direct.db"
+refused "missing file in a shared directory" "shared directory" DB_PATH="$SHARED/none.db"
+refused "missing LOG_DIR in a shared directory" "shared directory" LOG_DIR="$SHARED/logs"
+refused "LOG_DIR is the shared directory" "shared directory" LOG_DIR="$SHARED"
+mkdir -m 700 "$SHARED/private"
+cp "$INSTALL/data/scheduler.db" "$SHARED/private/scheduler.db"
+accepted "database in a private directory below it" DB_PATH="$SHARED//private/scheduler.db"
+refused "private database, but LOG_DIR directly in the same shared directory" "shared directory" \
+    DB_PATH="$SHARED/private/scheduler.db" LOG_DIR="$SHARED/logs"
+refused "private LOG_DIR, but database directly in the same shared directory" "shared directory" \
+    DB_PATH="$SHARED/direct.db" LOG_DIR="$SHARED/private"
+chmod 755 "$SHARED/private"
+refused "directory below it open to others" "shared directory" DB_PATH="$SHARED/private/scheduler.db"
+chmod 700 "$SHARED/private"; chmod 777 "$SHARED"
+refused "shared directory without the sticky bit" "chmod go-w" DB_PATH="$SHARED/private/scheduler.db"
+
+echo "=== 8. New files are private ==="
+fresh_install
+rmdir "$INSTALL/logs"
+(umask 002; run scheduler)
+assert_eq "LOG_DIR is created with mode 700" "700" "$(stat -c %a "$INSTALL/logs")"
+assert_eq "log files are created with mode 600" "600" "$(stat -c %a "$INSTALL"/logs/*.log)"
+# A default ACL can override umask; imitate it with a mkdir that adds g+w.
+fresh_install
+rmdir "$INSTALL/logs"
+rm "$FAKE_BIN/mkdir"
+printf '#!/bin/bash\n/usr/bin/mkdir "$@" && chmod g+w "${@: -1}"\n' > "$FAKE_BIN/mkdir"
+chmod +x "$FAKE_BIN/mkdir"
+run scheduler
+assert_eq "a new LOG_DIR that turns out group-writable is refused" "1" "$?"
+assert_eq "nothing is logged there" "0" "$(find "$INSTALL/logs" -type f | wc -l)"
+
+print_test_summary

@@ -38,6 +38,7 @@ TESTS=(
     no_rerun_same_session
     orphan_recovery_fix
     orphan_status
+    path_trust
     pid_identity
     pid_reuse_cross_restart
     pid_reuse_defense

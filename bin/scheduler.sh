@@ -3,7 +3,15 @@
 # bin/scheduler.sh
 # Resource-Aware Orchestrator Main Script
 
-source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# Do not execute a common.sh that another local user could have changed.
+# common.sh checks everything else and fails if it cannot be trusted.
+COMMON_SH="$(dirname "${BASH_SOURCE[0]}")/common.sh"
+if [ -z "$(find "$COMMON_SH" -maxdepth 0 -type f \( -uid "$EUID" -o -uid 0 \) ! -perm /022)" ]; then
+    echo "[Error] Refusing to start: $COMMON_SH must be a regular file owned by you or root and not writable by group or others. See \"File Permissions\" in README.md." >&2
+    exit 1
+fi
+# shellcheck source=bin/common.sh
+source "$COMMON_SH" || exit 1
 
 source "$PROJECT_ROOT/bin/monitor.sh"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
@@ -18,6 +26,8 @@ if [[ "$LOG_DIR" != /* ]]; then
 fi
 
 mkdir -p "$LOG_DIR"
+# Check the result too: a default ACL can override umask.
+require_trusted "$LOG_DIR/" || exit 1
 
 # Function to check if current time is within range
 # Supports cross-day ranges (e.g. 18:00 to 06:00)

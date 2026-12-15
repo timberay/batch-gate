@@ -3,7 +3,15 @@
 # bin/monitor.sh
 # Batch Job System Resource Monitoring Logic
 
-source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# Do not execute a common.sh that another local user could have changed.
+# common.sh checks everything else and fails if it cannot be trusted.
+COMMON_SH="$(dirname "${BASH_SOURCE[0]}")/common.sh"
+if [ -z "$(find "$COMMON_SH" -maxdepth 0 -type f \( -uid "$EUID" -o -uid 0 \) ! -perm /022)" ]; then
+    echo "[Error] Refusing to start: $COMMON_SH must be a regular file owned by you or root and not writable by group or others. See \"File Permissions\" in README.md." >&2
+    exit 1
+fi
+# shellcheck source=bin/common.sh
+source "$COMMON_SH" || exit 1
 
 # Ensure iostat (from sysstat package) is available; install if missing.
 # Returns 0 if iostat is present at exit, non-zero on install failure.

@@ -45,7 +45,7 @@ resource-aware-orchestrator/
 │   ├── monitor.sh      # The body check tool (10 resource metrics)
 │   ├── db_query.sh     # The tool for talking to the notebook
 │   ├── migrate_db.sh   # The tool for updating the notebook layout
-│   └── common.sh       # Shared environment loading and input validation
+│   └── common.sh       # Shared path checks, environment loading and input validation
 ├── sql/
 │   └── init_db.sql     # The original layout for the notebook
 ├── data/
@@ -66,8 +66,13 @@ resource-aware-orchestrator/
 - SQLite3 and sysstat (Tools for the helper to work)
 - Docker (The boxes that need batch job execution)
 
+Put the project in a directory that only your account (or root) can change, and
+work as the account that will run the helper. See [File Permissions](#file-permissions).
+
 ### 2. Make the notebook
 ```bash
+umask 077        # keep everything you create private; stay in this shell for step 3
+chmod -R go-w .  # a fresh checkout is often group-writable
 mkdir -p data logs
 sqlite3 data/scheduler.db < sql/init_db.sql
 ```
@@ -76,8 +81,17 @@ sqlite3 data/scheduler.db < sql/init_db.sql
 Copy the template and edit it with your favorite text editor:
 ```bash
 cp .env.example .env
+chmod 600 .env
 vi .env
 ```
+The file is read as plain `KEY=VALUE` lines and is never executed:
+- `# comments`, also after a value, and values in single or double quotes work.
+- Variables (`$HOME`), commands (`$(...)`), `~` and `\` are not expanded. A line that
+  needs them stops the helper with the line number. Put a value with special characters
+  in single quotes.
+- Only the settings under [Changing the Rules](#changing-the-rules) are read. Others are
+  ignored with a warning and are not passed on to the jobs.
+- A variable already set in the environment wins over the file.
 
 ### 4. Add Your Batch Jobs
 Add the names of the boxes you want to organize:
@@ -91,6 +105,36 @@ Add the names of the boxes you want to organize:
 chmod +x bin/*.sh
 ./bin/scheduler.sh
 ```
+
+### File Permissions
+Every script refuses to start, before it installs or writes anything, if another local
+user could change what it uses. This covers the scripts in `bin/`, `.env`, the database
+(with its `-wal`, `-shm` and `-journal` files) and `LOG_DIR`, and **every directory above
+them up to `/`**. Each must:
+- be owned by the account that runs the helper, or by root,
+- not be a symbolic link,
+- not be writable by group or others.
+
+A shared directory such as `/tmp` is accepted only above an existing private directory
+(mode `700`) of the same account. Some systems make `/var/log` group-writable, so a
+`LOG_DIR` below it is refused there.
+
+The helper never changes existing permissions. If it refuses to start after an upgrade,
+or because files were created with `umask 002`, fix them yourself in the project directory:
+```bash
+# 1. See the owner and mode of every directory on the way.
+namei -l "$(pwd -P)/.env"
+# 2. This must print nothing. Sort out links and files of other accounts first;
+#    do not chmod them.
+find . \( -type l -o ! -user "$(id -un)" \) -print
+# 3. Remove write access for group and others.
+chmod -R go-w .
+chmod 600 .env
+```
+For a directory above the project, run `chmod go-w <directory>` if only you need to write
+there, or move the project. Do the same for a `DB_PATH` or `LOG_DIR` outside the project.
+
+New files, including those that jobs create, get `umask 077` (no access for other accounts).
 
 ## How to Use It
 
@@ -275,12 +319,17 @@ You can also run a single game:
 ./tests/test_kill_grace.sh                 # Check kill_process_tree starttime re-verification and KILL_GRACE_SEC env var
 
 # Code Quality
-./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.)
+./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.) and reads .env without executing it
+./tests/test_path_trust.sh          # Check every script refuses to run, and changes nothing, when another user could modify its files
 ./tests/test_local_keyword_fix.sh   # Check variable scoping (local keyword usage)
 ./tests/test_exec_redirect.sh       # Check stderr is not permanently redirected
 ```
 
 ## Upgrading
+
+Scripts now refuse to run from a project that other accounts can write to, and `.env` is
+no longer executed. Before restarting, follow [File Permissions](#file-permissions) and
+check `.env` for variables or commands.
 
 When upgrading from a pre-(PID, starttime) version, any jobs left in the
 RUNNING state by the old scheduler will lack a recorded `pid_starttime`

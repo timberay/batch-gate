@@ -3,42 +3,173 @@
 # bin/common.sh
 # Common environment and helper functions for Resource-Aware Orchestrator
 
+# Returns non-zero, without creating or changing anything, if the installation
+# or its settings cannot be trusted. Every script that sources this file must
+# then stop at once.
+
+# Everything created from here on is private to this account.
+umask 077
+
 # 1. Base Directory Discovery
 # This script is located in bin/, so PROJECT_ROOT is one level up
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || return 1
 export PROJECT_ROOT
 
-# 2. Environment Loading
-# Preserves existing environment variables if they are already set
-load_env() {
-    if [ -f "$PROJECT_ROOT/.env" ]; then
-        # Save ALL config variables that might be pre-set
-        local _SAVED_VARS=(
-            DB_PATH LOG_DIR LOG_RETENTION_DAYS
-            START_TIME END_TIME
-            RESOURCE_THRESHOLD CHECK_INTERVAL JOB_TIMEOUT_SEC JOB_IDLE_TIMEOUT
-            IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD
-            DISK_DEVICE NET_INTERFACE MAX_BANDWIDTH
-            MAX_CONCURRENT_JOBS KILL_GRACE_SEC
-            RUN_RETENTION_MIN RUN_RETENTION_DAYS MANUAL_JOB_RETENTION_DAYS
-        )
-        declare -A _SAVED
-        for var in "${_SAVED_VARS[@]}"; do
-            [ -n "${!var}" ] && _SAVED[$var]="${!var}"
-        done
+# 2. Path Trust
+# require_trusted PATH... (absolute; a regular file, or a directory if it ends in /)
+# Fails if another local user could replace or modify any PATH. Every component
+# from PATH up to "/" must be owned by this account or root, must not be a
+# symbolic link and must not be group- or other-writable. One exception: a
+# sticky shared directory such as /tmp may be passed through, but only into an
+# existing directory that is private to this account. A PATH that does not
+# exist yet is fine when the directories above it pass.
+# db_query.sh runs this for every query, so each component is looked at once.
+require_trusted() {
+    local path item parent record uid mode kind expected problem fix
+    local -A targets=() info=()
+    local -a items=()
 
-        set -a
-        source "$PROJECT_ROOT/.env"
-        set +a
-
-        # Restore pre-existing values
-        for var in "${!_SAVED[@]}"; do
-            export "$var"="${_SAVED[$var]}"
+    # List every component once.
+    for path in "$@"; do
+        expected="regular file"
+        [[ "$path" == */ ]] && expected="directory"
+        while [[ "$path" == ?*/ ]]; do path="${path%/}"; done
+        targets["$path"]="$expected"
+        while [ -z "${info["$path"]-}" ]; do
+            info["$path"]="missing"
+            items+=("$path")
+            [ "$path" = "/" ] && break
+            path="${path%/*}"
+            while [[ "$path" == ?*/ ]]; do path="${path%/}"; done
+            path="${path:-/}"
         done
-    fi
+    done
+
+    # Each record is "UID HEXMODE NAME".
+    while IFS= read -r -d '' record; do
+        item="${record#* }"
+        info["${item#* }"]="${record%% *} ${item%% *}"
+    done < <(stat --printf '%u %f %n\0' -- "${items[@]}" 2>/dev/null)
+
+    for item in "${items[@]}"; do
+        record="${info["$item"]}"
+        expected="${targets["$item"]-directory}"
+        problem=""
+        fix=""
+        kind="missing"
+        mode=0
+        # A missing file is not looked up again: SQLite creates and removes
+        # -wal and -shm all the time, and once the directories above pass,
+        # nobody else can have put it there.
+        if [ "$record" != "missing" ]; then
+            uid="${record% *}"
+            mode=$((16#${record#* }))
+            case $((mode >> 12)) in
+                4) kind="directory" ;;
+                8) kind="regular file" ;;
+                10) kind="symbolic link" ;;
+                *) kind="special file" ;;
+            esac
+        fi
+
+        if [ "$kind" = "missing" ]; then
+            [ "$item" = "/" ] && problem="cannot be checked"
+        elif [ "$kind" = "symbolic link" ]; then
+            problem="is a symbolic link; use the real path"
+        elif [ "$uid" -ne "$EUID" ] && [ "$uid" -ne 0 ]; then
+            problem="is owned by another account (uid $uid)"
+        elif [ "$kind" != "$expected" ]; then
+            problem="is not a $expected"
+        elif [ $((mode & 0022)) -ne 0 ]; then
+            if [ "$kind" = "directory" ] && [ $((mode & 01000)) -ne 0 ]; then
+                # Passing through is judged below, at the component under it.
+                [ -n "${targets["$item"]-}" ] && problem="is a shared directory, not a private one"
+            else
+                problem="is writable by group or others"
+                fix="chmod go-w"
+                [ "$item" = "$PROJECT_ROOT/.env" ] && [ "$uid" -eq "$EUID" ] && fix="chmod 600"
+            fi
+        fi
+
+        # Only an existing private directory may be in a sticky shared directory.
+        if [ -z "$problem" ] && { [ "$kind" != "directory" ] || [ "$uid" -ne "$EUID" ] || [ $((mode & 0077)) -ne 0 ]; }; then
+            parent="${item%/*}"
+            while [[ "$parent" == ?*/ ]]; do parent="${parent%/}"; done
+            record="${info["${parent:-/}"]}"
+            [ "$record" = "missing" ] && continue
+            mode=$((16#${record#* }))
+            [ $((mode & 01000)) -ne 0 ] && [ $((mode & 0022)) -ne 0 ] &&
+                problem="is in a shared directory; use an existing private directory (mode 700) there"
+        fi
+        if [ -n "$problem" ]; then
+            printf -v item '%q' "$item"
+            echo "[Error] Refusing to start: $item $problem.${fix:+ Run: $fix $item} See \"File Permissions\" in README.md." >&2
+            return 1
+        fi
+    done
+    return 0
 }
 
-# 3. Path Normalization
+# 3. Environment Loading
+# Reads .env as plain KEY=VALUE lines; nothing in it is executed or expanded.
+# A value that the shell would have expanded or split is an error, so an
+# accepted line means exactly what it meant when this file was sourced.
+# Preserves existing environment variables if they are already set
+load_env() {
+    local env_file="$PROJECT_ROOT/.env"
+    require_trusted "$PROJECT_ROOT"/bin/{common,monitor,db_query,migrate_db,scheduler}.sh "$env_file" || return 1
+    [ -e "$env_file" ] || return 0
+
+    local keys=(
+        DB_PATH LOG_DIR LOG_RETENTION_DAYS
+        START_TIME END_TIME
+        RESOURCE_THRESHOLD CHECK_INTERVAL JOB_TIMEOUT_SEC JOB_IDLE_TIMEOUT
+        IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD
+        DISK_DEVICE NET_INTERFACE MAX_BANDWIDTH
+        MAX_CONCURRENT_JOBS KILL_GRACE_SEC
+        RUN_RETENTION_MIN RUN_RETENTION_DAYS MANUAL_JOB_RETENTION_DAYS
+    )
+    local blank='^[[:space:]]*(#.*)?$'
+    local plain='[^[:space:]"'\''$`\~;&|<>()]*'
+    local quoted=\''[^'\'']*'\''|"[^"$`\]*"'
+    local assignment="^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=($quoted|$plain)([[:space:]]+#.*)?[[:space:]]*\$"
+    local -A parsed=()
+    local -a lines=()
+    local number key value unknown=""
+
+    mapfile -t lines < "$env_file" || return 1
+    for number in "${!lines[@]}"; do
+        [[ "${lines[number]}" =~ $blank ]] && continue
+        if [[ ! "${lines[number]}" =~ $assignment ]]; then
+            echo "[Error] $env_file line $((number + 1)) is not a plain KEY=VALUE setting. Variables and commands are not expanded; put a value with special characters in single quotes." >&2
+            return 1
+        fi
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        [[ "$value" == [\"\']* ]] && value="${value:1:-1}"
+        if [[ " ${keys[*]} " == *" $key "* ]]; then
+            parsed[$key]="$value"
+        else
+            unknown+=" $key"
+        fi
+    done
+
+    # Child scripts load .env again; say this only once.
+    if [ -n "$unknown" ] && [ -z "${RAO_UNKNOWN_KEYS_REPORTED:-}" ]; then
+        echo "[Warning] Ignoring unknown settings in $env_file:$unknown" >&2
+        export RAO_UNKNOWN_KEYS_REPORTED=1
+    fi
+
+    for key in "${keys[@]}"; do
+        if [ -n "${!key}" ]; then
+            export "$key=${!key}"
+        elif [ -n "${parsed[$key]+set}" ]; then
+            export "$key=${parsed[$key]}"
+        fi
+    done
+}
+
+# 4. Path Normalization
 resolve_paths() {
     # DB_PATH resolution
     DB_PATH="${DB_PATH:-$PROJECT_ROOT/data/scheduler.db}"
@@ -53,11 +184,13 @@ resolve_paths() {
         LOG_DIR="$PROJECT_ROOT/$LOG_DIR"
     fi
     export LOG_DIR
+
+    # Includes the files SQLite opens along with the database.
+    require_trusted "$DB_PATH" "$DB_PATH"-{wal,shm,journal} "$LOG_DIR/"
 }
 
 # Initial Execution
-load_env
-resolve_paths
+load_env && resolve_paths || return 1
 
 # Cycle history retention (used by daily cleanup in scheduler main loop).
 # Keep at least RUN_RETENTION_MIN runs OR RUN_RETENTION_DAYS days of runs,
