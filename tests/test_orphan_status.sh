@@ -178,10 +178,12 @@ assert_eq "damaged rows are reported by id, unrecorded values are not" "30 31 32
     "$(grep -oP '\[Error\] Job id=\K[0-9]+(?= has an invalid)' "$OUT" | sort -n | paste -sd' ')"
 assert_eq "no raw value of a damaged row is logged" "0" "$(grep -cE 'forged|99999\|' "$OUT")"
 
-# A failed query is not the same as "no jobs".
-DROPPED="$PROJECT_ROOT/data/dropped.db"
-sqlite3 "$DROPPED" "CREATE TABLE services (id INTEGER PRIMARY KEY);"
-(DB_PATH="$DROPPED" START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 exec "$PROJECT_ROOT/bin/scheduler.sh") > "$OUT" 2>&1 &
+# A failed query is not the same as "no jobs". The renamed column breaks the
+# lookups but not the migration, which would keep the scheduler from starting.
+RENAMED="$PROJECT_ROOT/data/renamed.db"
+sqlite3 -bail "$RENAMED" < "$PROJECT_ROOT/sql/init_db.sql" || exit 1
+sqlite3 "$RENAMED" "ALTER TABLE services RENAME COLUMN container_name TO name;" || exit 1
+(DB_PATH="$RENAMED" START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 exec "$PROJECT_ROOT/bin/scheduler.sh") > "$OUT" 2>&1 &
 SCHED_PID=$!
 for ((i = 0; i < 30; i++)); do
     grep -q 'Outside working hours' "$OUT" && break

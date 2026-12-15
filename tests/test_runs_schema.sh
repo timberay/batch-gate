@@ -51,6 +51,14 @@ assert_eq "jobs preserved across migration" "1" "$JOB_COUNT"
 HAS_INDEX=$(sqlite3 "$TEST_DB" "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_jobs_run_id';")
 assert_eq "idx_jobs_run_id created" "idx_jobs_run_id" "$HAS_INDEX"
 
+# The index used to look up a service's jobs, on a migrated and on a new DB
+NEW_DB=$(setup_test_db) || exit 1
+for db in "$TEST_DB" "$NEW_DB"; do
+    INDEX_COLS=$(sqlite3 "$db" "SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info('idx_jobs_service_status_start') ORDER BY seqno);")
+    assert_eq "idx_jobs_service_status_start in $(basename "$db")" "service_id,status,start_time" "$INDEX_COLS"
+done
+cleanup_test_db "$NEW_DB"
+
 # Assertion 5: pre-existing job's run_id is NULL (not assigned to any run)
 PREEX_RUN=$(sqlite3 "$TEST_DB" "SELECT COALESCE(run_id, 'NULL') FROM jobs WHERE id=1;")
 assert_eq "pre-migration job has run_id=NULL" "NULL" "$PREEX_RUN"

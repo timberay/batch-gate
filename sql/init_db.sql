@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_service_status_start ON jobs(service_id, status, start_time);
 
 -- Heartbeat Table
 CREATE TABLE IF NOT EXISTS heartbeat (

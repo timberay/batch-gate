@@ -48,6 +48,8 @@ if [ ! -f "$DB_PATH" ]; then
 fi
 
 # Helper function for safe concurrent DB access
+# Pass SQL as an argument, never on stdin: sqlite3 then stops at the first error
+# and an open transaction is rolled back when it exits.
 migrate_query() {
     sqlite3 "$DB_PATH" "PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; $1"
 }
@@ -58,10 +60,14 @@ add_column_if_missing() {
     local COLUMN=$2
     local TYPE_AND_DEFAULT=$3
 
-    # Check if column exists (using safe query)
-    local EXISTS=$(migrate_query "PRAGMA table_info($TABLE);" | grep "|$COLUMN|")
-    
-    if [ -z "$EXISTS" ]; then
+    # A failed lookup must not pass for a missing column
+    local TABLE_INFO
+    if ! TABLE_INFO=$(migrate_query "PRAGMA table_info($TABLE);"); then
+        echo "[Migration] [Error] Failed to read the columns of '$TABLE'." >&2
+        return 1
+    fi
+
+    if ! grep -q "|$COLUMN|" <<<"$TABLE_INFO"; then
         echo "[Migration] Adding column '$COLUMN' to table '$TABLE'..."
         migrate_query "ALTER TABLE $TABLE ADD COLUMN $COLUMN $TYPE_AND_DEFAULT;"
         if [ $? -eq 0 ]; then
@@ -77,12 +83,12 @@ add_column_if_missing() {
 echo "[Migration] Checking database schema for $DB_PATH..."
 
 # 1. Services Table Migrations
-add_column_if_missing "services" "is_active" "INTEGER DEFAULT 1"
+add_column_if_missing "services" "is_active" "INTEGER DEFAULT 1" || exit 1
 
 # 2. Jobs Table Migrations
-add_column_if_missing "jobs" "pid" "INTEGER"
-add_column_if_missing "jobs" "pid_starttime" "INTEGER"
-add_column_if_missing "jobs" "process_state" "TEXT DEFAULT 'UNKNOWN'"
+add_column_if_missing "jobs" "pid" "INTEGER" || exit 1
+add_column_if_missing "jobs" "pid_starttime" "INTEGER" || exit 1
+add_column_if_missing "jobs" "process_state" "TEXT DEFAULT 'UNKNOWN'" || exit 1
 
 # 3.1 Runs Table — cycle-based history (added 2026-04)
 echo "[Migration] Ensuring runs table exists..."
@@ -97,28 +103,32 @@ migrate_query "CREATE TABLE IF NOT EXISTS runs (
     failed_count    INTEGER DEFAULT 0,
     timeout_count   INTEGER DEFAULT 0,
     orphaned_count  INTEGER DEFAULT 0
-);"
-migrate_query "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);"
-migrate_query "CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at);"
+);" || exit 1
+migrate_query "CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);" || exit 1
+migrate_query "CREATE INDEX IF NOT EXISTS idx_runs_started_at ON runs(started_at);" || exit 1
 
-# 3.2 Jobs.run_id — FK into runs, plus dedup-query index
-add_column_if_missing "jobs" "run_id" "INTEGER REFERENCES runs(id)"
-migrate_query "CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id);"
+# 3.2 Jobs.run_id — FK into runs, plus the indexes on jobs (also used in step 4)
+add_column_if_missing "jobs" "run_id" "INTEGER REFERENCES runs(id)" || exit 1
+JOBS_INDEXES="CREATE INDEX IF NOT EXISTS idx_jobs_run_id ON jobs(run_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_service_status_start ON jobs(service_id, status, start_time);"
+migrate_query "$JOBS_INDEXES" || exit 1
 
 # 3. Heartbeat Table Migration
 echo "[Migration] Ensuring heartbeat table exists..."
-migrate_query "CREATE TABLE IF NOT EXISTS heartbeat (id INTEGER PRIMARY KEY, last_pulse DATETIME);"
+migrate_query "CREATE TABLE IF NOT EXISTS heartbeat (id INTEGER PRIMARY KEY, last_pulse DATETIME);" || exit 1
 
 # 4. Jobs Table Status Constraint Migration (Requires table recreation in SQLite)
 check_and_update_status_constraint() {
-    local SCHEMA=$(migrate_query "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs';")
+    local SCHEMA
+    if ! SCHEMA=$(migrate_query "SELECT sql FROM sqlite_master WHERE type='table' AND name='jobs';"); then
+        echo "[Migration] [Error] Failed to read the schema of 'jobs'." >&2
+        return 1
+    fi
     if ! echo "$SCHEMA" | grep -q "ORPHANED" || ! echo "$SCHEMA" | grep -q "TIMEOUT"; then
         echo "[Migration] Updating status CHECK constraint in 'jobs' table..."
 
-        sqlite3 "$DB_PATH" <<'MIGRATION_EOF'
-PRAGMA busy_timeout=10000;
-PRAGMA journal_mode=WAL;
-PRAGMA foreign_keys=OFF;
+        # The indexes follow jobs to its old name, so they are recreated after the drop
+        if migrate_query "PRAGMA foreign_keys=OFF;
 BEGIN TRANSACTION;
 
 ALTER TABLE jobs RENAME TO jobs_old;
@@ -126,6 +136,7 @@ ALTER TABLE jobs RENAME TO jobs_old;
 CREATE TABLE jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     service_id INTEGER NOT NULL,
+    run_id INTEGER REFERENCES runs(id),
     status TEXT NOT NULL CHECK(status IN ('WAITING', 'RUNNING', 'COMPLETED', 'FAILED', 'TIMEOUT', 'ORPHANED')),
     pid INTEGER,
     pid_starttime INTEGER,
@@ -137,15 +148,14 @@ CREATE TABLE jobs (
     FOREIGN KEY (service_id) REFERENCES services(id)
 );
 
-INSERT INTO jobs (id, service_id, status, pid, pid_starttime, process_state, start_time, end_time, duration, message)
-    SELECT id, service_id, status, pid, pid_starttime, process_state, start_time, end_time, duration, message FROM jobs_old;
+INSERT INTO jobs (id, service_id, run_id, status, pid, pid_starttime, process_state, start_time, end_time, duration, message)
+    SELECT id, service_id, run_id, status, pid, pid_starttime, process_state, start_time, end_time, duration, message FROM jobs_old;
 
 DROP TABLE jobs_old;
 
-COMMIT;
-PRAGMA foreign_keys=ON;
-MIGRATION_EOF
-        if [ $? -eq 0 ]; then
+$JOBS_INDEXES
+
+COMMIT;"; then
             echo "[Migration] Successfully updated status constraint."
         else
             echo "[Migration] [Error] Failed to update status constraint." >&2
@@ -155,7 +165,7 @@ MIGRATION_EOF
     return 0
 }
 
-check_and_update_status_constraint
+check_and_update_status_constraint || exit 1
 
 echo "[Migration] Database schema is up-to-date."
 exit 0

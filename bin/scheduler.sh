@@ -714,7 +714,10 @@ COMMIT;") || JOB_ID=""
     LAST_LOG_CLEANUP=""
 
     # Run Database Migration (ensure schema is up-to-date)
-    "$PROJECT_ROOT/bin/migrate_db.sh"
+    if ! "$PROJECT_ROOT/bin/migrate_db.sh"; then
+        log "[Error] Database migration failed. Refusing to start."
+        exit 1
+    fi
     
     # PID Tracking and State Management
     declare -A BG_PIDS       # KEY=CONTAINER_NAME, VALUE=PID

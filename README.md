@@ -308,7 +308,7 @@ You can also run a single game:
 ./tests/test_service_deactivated_mid_cycle.sh    # Check is_active=0 mid-cycle does not abort in-flight jobs and is never re-dispatched into a later cycle
 
 # Run Lifecycle (cycle-based history)
-./tests/test_runs_schema.sh             # Check runs table + jobs.run_id migration is idempotent
+./tests/test_runs_schema.sh             # Check runs table + jobs.run_id migration is idempotent and the jobs indexes exist
 ./tests/test_run_lifecycle.sh           # Check run opens on window entry and closes COMPLETED/PARTIAL naturally
 ./tests/test_run_aborted_on_shutdown.sh # Check the open run is closed ABORTED on cleanup_and_exit
 ./tests/test_run_recovery.sh            # Check stale RUNNING runs are recovered to ABORTED on startup
@@ -337,7 +337,7 @@ You can also run a single game:
 ./tests/test_db_error_handling.sh          # Check how the helper handles notebook errors
 ./tests/test_db_query_fixes.sh             # Check database query edge cases
 ./tests/test_db_busy_timeout_contention.sh # Check PRAGMA busy_timeout carries contending writers through real lock holds
-./tests/test_migrate_constraint.sh         # Check schema migration with constraints
+./tests/test_migrate_constraint.sh         # Check the status constraint migration keeps rows, run links and indexes; a failed one keeps the original and stops the scheduler
 
 # Process & Recovery
 ./tests/test_orphan_status.sh              # Check if the helper detects jobs after a crash, and that damaged job rows never lead to a signal or change another job
@@ -376,6 +376,10 @@ Service names are now checked as described in [Add Your Batch Jobs](#4-add-your-
 Rename services whose name starts with `.`, `_` or `-`, or they no longer run. A job row
 with a damaged name, PID or starttime is closed without sending a signal, and its id is
 logged.
+
+The database schema is updated when the scheduler starts. If a step fails, the scheduler
+logs `[Error] Database migration failed` and exits without recovering or starting any job.
+Existing job rows are kept; fix the `sqlite3` error printed above that line and start again.
 
 When upgrading from a pre-(PID, starttime) version, any jobs left in the
 RUNNING state by the old scheduler will lack a recorded `pid_starttime`
