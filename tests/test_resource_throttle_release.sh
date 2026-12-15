@@ -162,9 +162,12 @@ else
     echo "--- Phase 1 log (tail) ---"; tail -40 "$TMP_LOG_P1"
 fi
 
-# Let the loop iterate for ~5s under the throttled threshold so we can
-# observe MULTIPLE gate trips (not just one).
-sleep 5
+# Let the loop iterate under the throttled threshold so we can observe
+# MULTIPLE gate trips (not just one). One iteration takes about 5s here.
+for _ in {1..15}; do
+    [ "$(grep -c "Resource limit exceeded:" "$TMP_LOG_P1")" -ge 2 ] && break
+    sleep 1
+done
 
 # Stop Phase 1 before asserting — gives the loop a clean boundary so we are
 # not racing a half-finished iteration.

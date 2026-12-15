@@ -89,11 +89,13 @@ done
     || { FAIL=$((FAIL+1)); echo "[Fail] SL1/precondition: orphan did not take lock"; kill -9 $ORPHAN_PID 2>/dev/null; cleanup_test_db "$TEST_DB"; print_test_summary; exit 1; }
 
 # Launch the real scheduler with an always-open window so it will try to
-# dispatch svc-locked. Give it ~5 s of loop time.
+# dispatch svc-locked. Stop it once it reports the skip (~5 s), 20 s at most.
 export START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 RESOURCE_THRESHOLD=100 MAX_CONCURRENT_JOBS=2 KILL_GRACE_SEC=1
 SCHED_LOG=$(mktemp)
-timeout 5s "$SCHEDULER" >"$SCHED_LOG" 2>&1 &
+timeout 20s "$SCHEDULER" >"$SCHED_LOG" 2>&1 &
 SCHED_PID=$!
+while kill -0 "$SCHED_PID" 2>/dev/null && ! grep -q "external svc-lock held for" "$SCHED_LOG"; do sleep 0.5; done
+kill -TERM "$SCHED_PID" 2>/dev/null
 wait $SCHED_PID 2>/dev/null
 
 # SL1 assertions: no jobs row created (orphan still alive, lock still held)
@@ -201,8 +203,12 @@ wait_for_lock_free "${TEST_DB}.lock" \
 
 export START_TIME=00:00 END_TIME=23:59 CHECK_INTERVAL=1 RESOURCE_THRESHOLD=100 MAX_CONCURRENT_JOBS=2 KILL_GRACE_SEC=1
 SCHED_LOG=$(mktemp)
-timeout 8s "$SCHEDULER" >"$SCHED_LOG" 2>&1 &
+timeout 20s "$SCHEDULER" >"$SCHED_LOG" 2>&1 &
 SCHED_PID=$!
+# Stop it once the job has finished (~7 s), 20 s at most.
+while kill -0 "$SCHED_PID" 2>/dev/null &&
+    [ "$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE status<>'RUNNING';")" = 0 ]; do sleep 0.5; done
+kill -TERM "$SCHED_PID" 2>/dev/null
 wait $SCHED_PID 2>/dev/null
 
 JOB_STATUS=$($DB_QUERY "SELECT status FROM jobs WHERE service_id=(SELECT id FROM services WHERE container_name='svc-normal') ORDER BY id DESC LIMIT 1;")
