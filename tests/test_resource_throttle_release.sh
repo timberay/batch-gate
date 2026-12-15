@@ -31,6 +31,7 @@
 #   4. No leaked BG_PIDS state survives Phase 1 (verified by Phase 2 succeeding
 #      cleanly on the same DB).
 #   5. LAST_BYPASS_REASON is non-empty and surfaces in the log line.
+#   6. A failed measurement also blocks dispatch, until it succeeds again.
 #
 # Notes on edges intentionally NOT covered:
 #   - "in-flight jobs continue regardless of threshold" — would require a
@@ -222,10 +223,24 @@ echo "--- Phase 2: RESOURCE_THRESHOLD=100 -> dispatch must resume ---"
 # Phase 1 needs real readings (memory is never 0%); from here on the host must
 # count as recovered whatever its actual load is.
 pin_resource_readings
+# Disk I/O cannot be measured while this file exists.
+NO_SAMPLE="$TMPDIR/no_sample"
+touch "$NO_SAMPLE"
+echo "get_diskio_usage() { [ ! -e '$NO_SAMPLE' ] && echo 0; }" >> "$PROJECT_ROOT/bin/monitor.sh"
 TMP_LOG_P2=$(mktemp "$TMPDIR/test_resource_throttle_p2.XXXXXX.log")
 
 RESOURCE_THRESHOLD=100 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P2" 2>&1 &
 SCHED_PID=$!
+
+# CONTRACT 6: no dispatch while a measurement fails; the same scheduler
+# dispatches once it succeeds again.
+if wait_for_log "$TMP_LOG_P2" "Cannot measure: Disk I/O" 20; then
+    pass "Phase 2: failed measurement logged"
+else
+    fail "Phase 2: never saw 'Cannot measure: Disk I/O' within 20s"
+fi
+assert_eq "Phase 2: zero jobs rows while a measurement fails" "0" "$($DB_QUERY "SELECT COUNT(*) FROM jobs;")"
+rm "$NO_SAMPLE"
 
 # CONTRACT 3: dispatch resumes. With CHECK_INTERVAL=1 and 2 services, both
 # rows should land within ~10s comfortably. Give a generous timeout to absorb

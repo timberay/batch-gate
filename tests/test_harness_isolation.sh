@@ -93,22 +93,7 @@ wait "$OTHER_PID"
 assert_eq "no process is left" "0" "$(leftover_processes)"
 assert_eq "no sandbox is left" "0" "$(leftover_sandboxes)"
 
-echo "=== 5. Without iostat nothing is sourced or installed ==="
-FAKE_BIN="$TMPDIR/fake_bin"
-mkdir "$FAKE_BIN"
-for tool in bash dirname basename; do ln -s "$(command -v "$tool")" "$FAKE_BIN/$tool"; done
-for tool in apt-get dnf yum sudo; do
-    printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$TMPDIR/install_calls" > "$FAKE_BIN/$tool"
-    chmod +x "$FAKE_BIN/$tool"
-done
-for name in monitor scheduler_logic input_validation; do
-    OUT=$(PATH="$FAKE_BIN" TMPDIR="$SANDBOXES" bash "$CHECKOUT/tests/test_$name.sh" 2>&1)
-    assert_eq "test_$name.sh refuses to run" "1" "$?"
-    assert_eq "test_$name.sh says why" "1" "$(grep -c 'iostat not found; refusing to run' <<< "$OUT")"
-done
-assert_eq "no installer or sudo call" "no" "$([ -e "$TMPDIR/install_calls" ] && echo yes || echo no)"
-
-echo "=== 6. pin_resource_readings makes dispatch independent of host load ==="
+echo "=== 5. pin_resource_readings makes dispatch independent of host load ==="
 # Simulated overload: this checkout's CPU reading is always over any limit.
 echo 'get_cpu_usage() { echo 999; }' >> "$CHECKOUT/bin/monitor.sh"
 probe_dispatch() { # $1 = line to run before the scheduler starts; sets OUT
@@ -132,7 +117,7 @@ probe_dispatch "pin_resource_readings"
 assert_eq "overloaded, pinned: dispatch happens" "dispatched" "$OUT"
 assert_eq "pinning changed only the private copy" "0" "$(grep -c 'echo 0; }$' "$CHECKOUT/bin/monitor.sh")"
 
-echo "=== 7. run_all.sh verdicts ==="
+echo "=== 6. run_all.sh verdicts ==="
 rm -f "$CHECKOUT"/tests/test_probe_*.sh
 for file in "$CHECKOUT"/tests/test_*.sh; do
     [ "$(basename "$file")" = "test_helper.sh" ] || echo 'exit 0' > "$file"

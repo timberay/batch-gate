@@ -11,8 +11,8 @@ SHARED="$TMPDIR/shared"
 ERR="$TMPDIR/stderr"
 INSTALL_CALLS="$TMPDIR/install_calls"
 
-# All system tools except iostat, so an entry point that gets past the checks
-# would call the (recording) installer.
+# All system tools except iostat, with a recording sudo and installer, to show
+# that nothing is installed.
 FAKE_BIN="$TMPDIR/fake_bin"
 mkdir "$FAKE_BIN"
 ln -s /usr/bin/* "$FAKE_BIN/" 2>/dev/null
@@ -79,7 +79,7 @@ for name in scheduler db_query migrate_db; do
     accepted_rc=0; run "$name" || accepted_rc=$?
     assert_eq "$name.sh runs" "0" "$accepted_rc"
 done
-assert_eq "the install attempt is detectable here" "yes" "$([ -s "$INSTALL_CALLS" ] && echo yes || echo no)"
+assert_eq "nothing was installed without iostat" "no" "$([ -s "$INSTALL_CALLS" ] && echo yes || echo no)"
 
 echo "=== 2. Group- or other-writable ==="
 check_mode() { # MODE PATH

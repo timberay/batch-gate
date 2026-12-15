@@ -37,12 +37,6 @@ run_in_sandbox() {
     local test_file="$1"
     shift
 
-    # bin/monitor.sh tries to install sysstat as soon as it is sourced.
-    if ! command -v iostat >/dev/null; then
-        echo "[Error] iostat not found; refusing to run $test_file because bin/monitor.sh would try to install it. Install 'sysstat' first." >&2
-        exit 1
-    fi
-
     umask 077
     sandbox="$(mktemp -d "${TMPDIR:-/tmp}/rao-test.XXXXXX")" || exit 1
     trap 'trap "" INT TERM HUP; kill_marked_processes "RAO_TEST_SANDBOX=$sandbox/"; rm -rf -- "$sandbox"' EXIT

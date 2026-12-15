@@ -63,8 +63,16 @@ resource-aware-orchestrator/
 
 ### 1. What You Need
 - Bash Shell (A special way to talk to Linux)
-- SQLite3 and sysstat (Tools for the helper to work)
+- SQLite3 and sysstat (Tools for the helper to work). Install them yourself, for example
+  with `sudo apt-get install sqlite3 sysstat`; the helper never installs anything.
 - Docker (The boxes that need batch job execution)
+
+The body check also uses `vmstat`, `nproc`, `awk`, `df` and `ip`. If it cannot take one of
+its readings, the helper starts no new job, logs `Cannot measure: ...` with the names of
+the readings, and tries again after `CHECK_INTERVAL`. If `Disk I/O` or `Network` stays in
+that message although the tools are installed, set `DISK_DEVICE` or `NET_INTERFACE` in
+`.env` to a name listed by `iostat -dx` or `ip link`. `--status` and `--init` work without
+these tools.
 
 Put the project in a directory that only your account (or root) can change, and
 work as the account that will run the helper. See [File Permissions](#file-permissions).
@@ -117,7 +125,7 @@ chmod +x bin/*.sh
 ```
 
 ### File Permissions
-Every script refuses to start, before it installs or writes anything, if another local
+Every script refuses to start, before it writes anything, if another local
 user could change what it uses. This covers the scripts in `bin/`, `.env`, the database
 (with its `-wal`, `-shm` and `-journal` files) and `LOG_DIR`, and **every directory above
 them up to `/`**. Each must:
@@ -275,8 +283,9 @@ a busy computer cannot hold the jobs back.
 Each test runs in its own private copy of `bin/`, `sql/` and `tests/` under
 `${TMPDIR:-/tmp}/rao-test.*`, with its own database, logs, `HOME` and `TMPDIR`. Your
 `.env`, `data/`, `logs/` and running schedulers are not touched, and the copy and any
-leftover test processes are removed when the test ends or is interrupted. Tests need
-`iostat` (package `sysstat`) and refuse to start without it.
+leftover test processes are removed when the test ends or is interrupted.
+`test_resource_throttle_release.sh` takes real readings, so it needs `iostat`
+(package `sysstat`).
 
 You can also run a single game:
 ```bash
@@ -284,9 +293,9 @@ You can also run a single game:
 ./tests/test_harness_isolation.sh       # Check tests run isolated, stop on DB init failure, clean up when aborted, and run_all.sh catches missing/failing/unlisted tests
 
 # Resource Monitoring
-./tests/test_monitor.sh                 # Check all 10 resource metrics and thresholds
-./tests/test_threshold_boundary.sh      # Check check_thresholds -gt boundary semantics (at LIMIT = safe, LIMIT+1 = breach)
-./tests/test_resource_throttle_release.sh  # Check resource gate blocks dispatch and recovers cleanly (two-phase)
+./tests/test_monitor.sh                 # Check all 10 resource metrics and thresholds, that a failed reading is not 0, and that nothing is installed
+./tests/test_threshold_boundary.sh      # Check check_thresholds -gt boundary semantics (at LIMIT = safe, LIMIT+1 = breach) and readings that failed
+./tests/test_resource_throttle_release.sh  # Check resource gate blocks dispatch, also while a reading fails, and recovers cleanly
 
 # Scheduler Logic
 ./tests/test_scheduler_logic.sh                  # Check the time and waiting rules

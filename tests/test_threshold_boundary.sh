@@ -78,6 +78,14 @@ test_specialized "IOWAIT" 8  IOWAIT_THRESHOLD 20
 test_specialized "SWAP"   9  SWAP_THRESHOLD   50
 test_specialized "INODE"  10 INODE_THRESHOLD  90
 
+# --- A metric without a number was not measured: 2, not 0 or 1 ---
+METRICS=("CPU" "Memory" "Disk" "Disk I/O" "Network" "Process Score" "Load Avg Score" "I/O Wait" "Swap" "Inodes")
+for i in {1..10}; do
+    run_at "$i" ""
+    assert_eq "${METRICS[$((i - 1))]} not measured returns 2" "2" "$?"
+    assert_eq "${METRICS[$((i - 1))]} not measured is named" "${METRICS[$((i - 1))]}" "$LAST_BYPASS_REASON"
+done
+
 # --- Sanity: all-zero call must return 0 and clear bypass reason ---
 LAST_BYPASS_REASON="stale"
 check_thresholds 0 0 0 0 0 0 0 0 0 0 "$LIMIT"

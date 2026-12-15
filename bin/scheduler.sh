@@ -690,6 +690,7 @@ COMMIT;") || JOB_ID=""
     acquire_scheduler_lock "Start"
 
     log "Resource-Aware Orchestrator Started."
+    MISSING_TOOLS=$(check_monitor_deps 2>&1) || log "$MISSING_TOOLS"
 
     # Automatic Log Cleanup moved to loop
     LAST_LOG_CLEANUP=""
@@ -1130,7 +1131,11 @@ FROM services s WHERE s.is_active=1;")
                 SWAP=$(get_swap_usage)
                 INODE=$(get_inode_usage)
                 
-                if ! check_thresholds "$CPU" "$MEM" "$DISK" "$DISKIO" "$NET" "$PROC" "$LOAD" "$IOWAIT" "$SWAP" "$INODE" "$THRESHOLD"; then
+                check_thresholds "$CPU" "$MEM" "$DISK" "$DISKIO" "$NET" "$PROC" "$LOAD" "$IOWAIT" "$SWAP" "$INODE" "$THRESHOLD"
+                RESOURCE_STATE=$?
+                if [ "$RESOURCE_STATE" -eq 2 ]; then
+                    log "[Error] Cannot measure: $LAST_BYPASS_REASON. See \"What You Need\" in README.md. Container '$CONTAINER_NAME' is waiting..."
+                elif [ "$RESOURCE_STATE" -ne 0 ]; then
                     log "Resource limit exceeded: $LAST_BYPASS_REASON. Container '$CONTAINER_NAME' is waiting..."
                 else
                     # 5. Concurrency cap: fast-path count check (race-protected by atomic INSERT below)

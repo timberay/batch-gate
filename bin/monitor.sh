@@ -41,54 +41,6 @@ check_common_sh "$COMMON_SH" || exit 1
 source "$COMMON_SH" || exit 1
 validate_settings || exit 1
 
-# Ensure iostat (from sysstat package) is available; install if missing.
-# Returns 0 if iostat is present at exit, non-zero on install failure.
-ensure_iostat() {
-    if command -v iostat &> /dev/null; then
-        return 0
-    fi
-
-    echo "[Info] iostat not found. Attempting to install 'sysstat' package..." >&2
-
-    local PKG_CMD=""
-    if command -v apt-get &> /dev/null; then
-        PKG_CMD="apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y sysstat"
-    elif command -v dnf &> /dev/null; then
-        PKG_CMD="dnf install -y sysstat"
-    elif command -v yum &> /dev/null; then
-        PKG_CMD="yum install -y sysstat"
-    elif command -v pacman &> /dev/null; then
-        PKG_CMD="pacman -S --noconfirm sysstat"
-    elif command -v zypper &> /dev/null; then
-        PKG_CMD="zypper --non-interactive install sysstat"
-    elif command -v apk &> /dev/null; then
-        PKG_CMD="apk add --no-cache sysstat"
-    else
-        echo "[Error] No supported package manager detected. Install 'sysstat' (provides iostat) manually." >&2
-        return 1
-    fi
-
-    if [ "$(id -u)" -eq 0 ]; then
-        eval "$PKG_CMD" >&2
-    elif command -v sudo &> /dev/null; then
-        sudo -n true 2>/dev/null || {
-            echo "[Error] Passwordless sudo unavailable. Run: sudo bash -c \"$PKG_CMD\"" >&2
-            return 1
-        }
-        sudo -n bash -c "$PKG_CMD" >&2
-    else
-        echo "[Error] Need root or sudo to install sysstat. Run manually: $PKG_CMD" >&2
-        return 1
-    fi
-
-    if command -v iostat &> /dev/null; then
-        echo "[Info] iostat installed successfully." >&2
-        return 0
-    fi
-    echo "[Error] iostat install failed. Install 'sysstat' manually." >&2
-    return 1
-}
-
 # Check for required monitoring tools
 check_monitor_deps() {
     local MISSING=()
@@ -105,22 +57,21 @@ check_monitor_deps() {
     return 0
 }
 
-# Run dependency check on source (auto-install iostat first)
-ensure_iostat
-check_monitor_deps
+# The resource readings below print a number and return 0. If the reading cannot
+# be taken (tool missing or failing, no valid sample) they print nothing and
+# return 1, so a failure is never mistaken for a reading of 0.
 
 # CPU Usage calculated via 'vmstat' (using 2nd iteration for current load)
 get_cpu_usage() {
     # 2nd iteration of vmstat provides current interval average
     # Dynamically find the "id" (Idle) column index from the header (Line 2)
-    local IDLE=$(timeout 5 vmstat 1 2 | awk '
+    local IDLE
+    IDLE=$(set -o pipefail; timeout 5 vmstat 1 2 | awk '
         NR==2 { for(i=1; i<=NF; i++) if($i=="id") {col=i; break} }
         NR > 2 { val=$col }
         END { print val }
-    ')
-    if [ -z "$IDLE" ] || [[ ! $IDLE =~ ^[0-9]+$ ]]; then
-        IDLE=0 # Default to 0 idle (100% busy) on error
-    fi
+    ') || return 1
+    [[ $IDLE =~ ^[0-9]+$ ]] || return 1
     echo "$((100 - IDLE))"
 }
 
@@ -128,14 +79,13 @@ get_cpu_usage() {
 get_iowait() {
     # 2nd iteration of vmstat provides current interval average
     # Dynamically find the "wa" (Wait) column index from the header (Line 2)
-    local WAIT=$(timeout 5 vmstat 1 2 | awk '
+    local WAIT
+    WAIT=$(set -o pipefail; timeout 5 vmstat 1 2 | awk '
         NR==2 { for(i=1; i<=NF; i++) if($i=="wa") {col=i; break} }
         NR > 2 { val=$col }
         END { print val }
-    ')
-    if [ -z "$WAIT" ] || [[ ! $WAIT =~ ^[0-9]+$ ]]; then
-        WAIT=100 # Default to high wait on error
-    fi
+    ') || return 1
+    [[ $WAIT =~ ^[0-9]+$ ]] || return 1
     echo "$WAIT"
 }
 
@@ -145,7 +95,8 @@ get_cpu_load_average() {
     local CORES=$(nproc)
     # Extract 1-minute load average
     local LOAD1=$(awk '{print $1}' /proc/loadavg)
-    
+    [[ $CORES =~ ^[1-9][0-9]*$ && -n $LOAD1 ]] || return 1
+
     # Calculate score: (Load / Cores) * 100
     # e.g., Load 2.8 on 4 cores -> (2.8/4)*100 = 70
     local SCORE_LOAD=$(echo "$LOAD1 $CORES" | awk '{printf "%d", ($1/$2)*100}')
@@ -159,13 +110,11 @@ get_mem_usage() {
     # Single awk call to read both values from /proc/meminfo
     # MemAvailable is the best indicator of actual memory pressure on modern Linux
     if ! read -r TOTAL AVAIL < <(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {print t, a}' /proc/meminfo 2>/dev/null); then
-        echo "100"
-        return
+        return 1
     fi
     
     if [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ] || [ -z "$AVAIL" ]; then
-        echo "100" # Assume full on error
-        return
+        return 1
     fi
     
     # Calculate used percentage excluding cache/buffer (Total - Available)
@@ -187,7 +136,7 @@ get_disk_usage() {
     else
         PERCENT=$(df -hP "$TARGET_PATH" 2>/dev/null | tail -1 | awk '{print $5}' | sed 's/%//')
     fi
-    [ -z "$PERCENT" ] || [[ ! $PERCENT =~ ^[0-9]+$ ]] && PERCENT=100
+    [[ $PERCENT =~ ^[0-9]+$ ]] || return 1
     echo "$PERCENT"
 }
 
@@ -218,16 +167,13 @@ get_diskio_usage() {
     fi
 
     # 2. Extract %util from iostat (second sample for interval average)
-    local UTIL=$(timeout 5 iostat -dx 1 2 "$DISK" 2>/dev/null | awk -v dev="$DISK" '
+    local UTIL
+    UTIL=$(set -o pipefail; LC_ALL=C timeout 5 iostat -dx 1 2 "$DISK" 2>/dev/null | awk -v dev="$DISK" '
         /^Device/ {for(i=1;i<=NF;i++) if($i=="%util") col=i}
         $1 == dev {val=$col}
         END {print val}
-    ' | cut -d. -f1)
-    
-    if [ -z "$UTIL" ] || [[ ! $UTIL =~ ^[0-9]+$ ]]; then
-        UTIL=0 # Cannot measure — assume not busy (warn via check_monitor_deps)
-    fi
-    
+    ' | cut -d. -f1) || return 1
+    [[ $UTIL =~ ^[0-9]+$ ]] || return 1
     echo "$UTIL"
 }
 
@@ -255,6 +201,7 @@ get_bandwidth_usage() {
             done
             # Fallback to current default route interface if no physical ones found
             if [ ${#INTERFACES[@]} -eq 0 ]; then
+                command -v ip >/dev/null || return 1
                 local DEFAULT_IF=$(ip route get 8.8.8.8 2>/dev/null | grep -oP 'dev \K\S+')
                 [ -n "$DEFAULT_IF" ] && INTERFACES=("$DEFAULT_IF")
             fi
@@ -263,6 +210,7 @@ get_bandwidth_usage() {
         INTERFACES=("$TARGET_IFACE")
     fi
     
+    # No network is not an error
     [ ${#INTERFACES[@]} -eq 0 ] && echo "0" && return
 
     # 2. Capture initial stats for all target interfaces
@@ -280,6 +228,7 @@ get_bandwidth_usage() {
         local val1="${s1#*:}"
         local val2=$(awk -v iface="$iface" '$1 == iface":" {printf "%d", $2 + $10}' /proc/net/dev)
         
+        [[ $val1 =~ ^[0-9]+$ && $val2 =~ ^[0-9]+$ ]] || return 1
         local diff=$((val2 - val1))
         [ "$diff" -lt 0 ] && diff=0
         
@@ -310,11 +259,11 @@ get_bandwidth_usage() {
 get_swap_usage() {
     local TOTAL FREE
     if ! read -r TOTAL FREE < <(awk '/SwapTotal/ {t=$2} /SwapFree/ {f=$2} END {print t, f}' /proc/meminfo 2>/dev/null); then
-        echo "100"
-        return
+        return 1
     fi
+    [ -n "$TOTAL" ] && [ -n "$FREE" ] || return 1
     
-    if [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
+    if [ "$TOTAL" -eq 0 ]; then
         echo "0" # No swap is not an error
         return
     fi
@@ -339,10 +288,7 @@ get_inode_usage() {
         PERCENT=$(df -iP "$TARGET_PATH" 2>/dev/null | tail -1 | awk '{print $5}' | sed 's/%//')
     fi
 
-    if [ -z "$PERCENT" ] || [[ ! $PERCENT =~ ^[0-9]+$ ]]; then
-        echo "100"
-        return
-    fi
+    [[ $PERCENT =~ ^[0-9]+$ ]] || return 1
     echo "$PERCENT"
 }
 
@@ -461,6 +407,7 @@ get_proc_usage() {
     local RUNNING=$(grep procs_running /proc/stat | awk '{print $2}')
     local BLOCKED=$(grep procs_blocked /proc/stat | awk '{print $2}')
     local TOTAL=$(ls /proc | grep '^[0-9]' | wc -l)
+    [[ $CORES =~ ^[1-9][0-9]*$ && $RUNNING =~ ^[0-9]+$ && $BLOCKED =~ ^[0-9]+$ ]] || return 1
 
     # .env에 정의된 부하 기준율 (기본값 70) 
     local REF_VAL=${RESOURCE_THRESHOLD:-70}
@@ -493,11 +440,22 @@ LAST_BYPASS_REASON=""
 
 # Evaluate if any resource usage exceeds thresholds
 # Args: cpu mem disk diskio net proc load iowait swap inode threshold
-# Return: 0 if all safe, 1 if any exceeds
+# Return: 0 if all safe, 1 if any exceeds, 2 if any is not a number (the reading
+# failed). LAST_BYPASS_REASON then names the readings that failed.
 check_thresholds() {
-    local CPU=${1:-0}; local MEM=${2:-0}; local DISK=${3:-0}; local DISKIO=${4:-0}; local NET=${5:-0}; local PROC=${6:-0}; local LOAD=${7:-0}; local IOWAIT=${8:-0}; local SWAP=${9:-0}; local INODE=${10:-0}; local LIMIT=${11:-100}
+    local CPU=$1; local MEM=$2; local DISK=$3; local DISKIO=$4; local NET=$5; local PROC=$6; local LOAD=$7; local IOWAIT=$8; local SWAP=$9; local INODE=${10}; local LIMIT=${11:-100}
     local REASONS=()
     
+    local NAME
+    for NAME in "CPU" "Memory" "Disk" "Disk I/O" "Network" "Process Score" "Load Avg Score" "I/O Wait" "Swap" "Inodes"; do
+        [[ $1 =~ ^[0-9]+$ ]] || REASONS+=("$NAME")
+        shift
+    done
+    if [ ${#REASONS[@]} -gt 0 ]; then
+        LAST_BYPASS_REASON=$(IFS=','; echo "${REASONS[*]}")
+        return 2
+    fi
+
     if [ "$CPU" -gt "$LIMIT" ]; then REASONS+=("CPU ${CPU}%"); fi
     if [ "$MEM" -gt "$LIMIT" ]; then REASONS+=("Memory ${MEM}%"); fi
     if [ "$DISK" -gt "$LIMIT" ]; then REASONS+=("Disk ${DISK}%"); fi

@@ -250,5 +250,65 @@ kill -CONT $BG_PID 2>/dev/null
 kill $BG_PID 2>/dev/null
 wait $BG_PID 2>/dev/null
 
+# 22. A failed measurement is not the same as a reading of 0
+FAKE_TOOLS="$TMPDIR/fake_tools"
+mkdir "$FAKE_TOOLS"
+# An idle host: every tool prints a valid sample and exits with $FAKE_RC.
+cat > "$FAKE_TOOLS/vmstat" <<'FAKE'
+#!/bin/bash
+printf 'procs cpu\n r b us sy id wa\n 0 0 0 0 100 0\n 0 0 0 0 100 0\n'
+exit "$FAKE_RC"
+FAKE
+cat > "$FAKE_TOOLS/iostat" <<'FAKE'
+#!/bin/bash
+printf 'Device r/s %%util\nsda 0.00 0.00\nDevice r/s %%util\nsda 0.00 0.00\n'
+exit "$FAKE_RC"
+FAKE
+chmod +x "$FAKE_TOOLS"/*
+for fn in get_cpu_usage get_iowait get_diskio_usage; do
+    OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=0 DISK_DEVICE=sda; export FAKE_RC DISK_DEVICE; "$fn")
+    assert_eq "$fn on an idle host: 0, success" "0 rc=0" "$OUT rc=$?"
+    OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=1 DISK_DEVICE=sda; export FAKE_RC DISK_DEVICE; "$fn")
+    assert_eq "$fn when its tool fails: no value, failure" " rc=1" "$OUT rc=$?"
+done
+OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=0 DISK_DEVICE=sdz; export FAKE_RC DISK_DEVICE; get_diskio_usage)
+assert_eq "get_diskio_usage without a sample for the disk: failure" " rc=1" "$OUT rc=$?"
+OUT=$(export NET_INTERFACE=nosuchif0; get_bandwidth_usage)
+assert_eq "get_bandwidth_usage for an unknown interface: failure" " rc=1" "$OUT rc=$?"
+
+for tool in vmstat iostat nproc awk df; do
+    printf '#!/bin/bash\nexit 1\n' > "$FAKE_TOOLS/$tool"
+    chmod +x "$FAKE_TOOLS/$tool"
+done
+for fn in get_cpu_usage get_mem_usage get_disk_usage get_diskio_usage get_bandwidth_usage \
+    get_proc_usage get_cpu_load_average get_iowait get_swap_usage get_inode_usage; do
+    OUT=$(PATH="$FAKE_TOOLS:$PATH"; "$fn" 2>/dev/null)
+    assert_eq "$fn when every tool fails: no value, failure" " rc=1" "$OUT rc=$?"
+done
+
+# 23. Without iostat: loading, --status and --init work and nothing is installed
+NO_IOSTAT="$TMPDIR/no_iostat"
+INSTALL_CALLS="$TMPDIR/install_calls"
+mkdir "$NO_IOSTAT"
+ln -s /usr/bin/* "$NO_IOSTAT/" 2>/dev/null
+rm -f "$NO_IOSTAT/iostat"
+for tool in sudo apt-get dnf yum pacman zypper apk; do
+    rm -f "$NO_IOSTAT/$tool"
+    printf '#!/bin/bash\necho "%s" >> "%s"\n' "$tool" "$INSTALL_CALLS" > "$NO_IOSTAT/$tool"
+    chmod +x "$NO_IOSTAT/$tool"
+done
+DB_PATH=$(setup_test_db) || exit 1
+export DB_PATH
+OUT=$(PATH="$NO_IOSTAT" bash -c 'source "$1"' _ "$PROJECT_ROOT/bin/monitor.sh" 2>&1)
+assert_eq "loading monitor.sh without iostat: success, silent" " rc=0" "$OUT rc=$?"
+for option in --status --init; do
+    PATH="$NO_IOSTAT" "$SCHEDULER" "$option" >/dev/null 2>&1
+    assert_eq "scheduler.sh $option without iostat" "0" "$?"
+done
+OUT=$(PATH="$NO_IOSTAT"; get_diskio_usage 2>/dev/null)
+assert_eq "get_diskio_usage without iostat: no value, failure" " rc=1" "$OUT rc=$?"
+assert_eq "no installer or sudo call" "no" "$([ -e "$INSTALL_CALLS" ] && echo yes || echo no)"
+
+print_test_summary || exit 1
 echo "[Success] Resource Monitoring module tests passed!"
 exit 0
