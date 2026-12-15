@@ -107,7 +107,7 @@ touch "$TMPDIR/release-svc-1"
 expect_start_soon "(b) a slot freed by the scheduler's own child is refilled soon" svc-4
 assert_eq "(d) the running jobs reach the cap and never exceed it" 3 "$MAX_RUNNING"
 
-while [ $((SECONDS - RETRY_RELEASED)) -lt "$SOON" ]; do sleep 1; done
+while [ $((SECONDS - RETRY_RELEASED)) -lt "$CHECK_INTERVAL" ]; do sleep 1; done
 assert_eq "(c) the failed service is not retried before CHECK_INTERVAL" "1|0" "$(sql "$RETRY_DB" "
     SELECT COUNT(DISTINCT r.id),
            COUNT(CASE WHEN j.run_id > r.id AND julianday(j.start_time) < julianday(r.ended_at, '+$CHECK_INTERVAL seconds') THEN 1 END)
