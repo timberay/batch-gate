@@ -88,6 +88,7 @@ trap cleanup_all EXIT
 TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_sigmid_XXXXXX.sh")
 sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 60"|' \
     "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
+cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TEMP_SCHEDULER"
 
 # Common scheduler env. Always-open window so the window never closes on
@@ -126,7 +127,7 @@ run_signal_case() {
     # Fresh DB per sub-case. setup_test_db keys off basename of $0, so
     # multiple invocations within one test process collide on the file
     # path; rotate via a unique suffix.
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     # Move the seeded DB aside so each sub-case gets a truly fresh one.
     local UNIQ_DB="${TEST_DB%.db}_${SIG}.db"
     mv "$TEST_DB" "$UNIQ_DB"
@@ -139,7 +140,7 @@ run_signal_case() {
         ('svc-${SIG}-a', 1, 1),
         ('svc-${SIG}-b', 1, 1);"
 
-    TMP_LOG=$(mktemp "/tmp/test_sigterm_mid_window_${SIG}.XXXXXX.log")
+    TMP_LOG=$(mktemp "$TMPDIR/test_sigterm_mid_window_${SIG}.XXXXXX.log")
 
     # --- 1. Launch scheduler -------------------------------------------------
     # When a non-interactive bash spawns an async child with `&`, POSIX
@@ -279,7 +280,7 @@ run_signal_case() {
     echo ""
     echo "--- $TAG/C6: post-signal restart opens a fresh run ---"
 
-    TMP_LOG_2=$(mktemp "/tmp/test_sigterm_mid_window_${SIG}_phase2.XXXXXX.log")
+    TMP_LOG_2=$(mktemp "$TMPDIR/test_sigterm_mid_window_${SIG}_phase2.XXXXXX.log")
     bash "$BIN_DIR/scheduler.sh" >"$TMP_LOG_2" 2>&1 &
     SCHEDULER_PID_2=$!
 

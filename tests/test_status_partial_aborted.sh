@@ -52,7 +52,7 @@ assert_not_grep() {
 echo ""
 echo "--- Sub-case 1: latest run is PARTIAL ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services(container_name, priority) VALUES
@@ -125,7 +125,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- Sub-case 2: latest run is ABORTED (SIGTERM shutdown) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services(container_name) VALUES
@@ -174,7 +174,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- Sub-case 3: latest run is ABORTED (--init) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services(container_name) VALUES
@@ -224,7 +224,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- Sub-case 4: PARTIAL with un-dispatched service → WAITING row ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services(container_name) VALUES
@@ -278,7 +278,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- Sub-case 5: --status is read-only ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-readonly');"
 $DB_QUERY "INSERT INTO runs(started_at, ended_at, status, triggered_by,

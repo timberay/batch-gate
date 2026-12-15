@@ -30,9 +30,10 @@ echo "=============================="
 TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_sigterm_XXXXXX.sh")
 sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 60"|' \
     "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
+cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TEMP_SCHEDULER"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 cleanup_all() {

@@ -17,7 +17,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: natural-completion close honors in-flight RUNNING jobs ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-a',1),('svc-b',1);"
 
@@ -79,7 +79,7 @@ cleanup_test_db "$TEST_DB"
 # a fresh run opened to verify that the fix prevents the "re-dispatch in the
 # next run" symptom that the user actually observed.
 echo "--- Cross-run regression: no re-eligibility while old run still RUNNING ---"
-TEST_DB2=$(setup_test_db); export DB_PATH="$TEST_DB2"
+TEST_DB2=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB2"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-a',1),('svc-b',1);"
 
 R1=$(run_open_if_none auto)

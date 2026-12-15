@@ -5,7 +5,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: retention deletes old runs but preserves recent + RUNNING ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 source "$SCHEDULER" --no-run

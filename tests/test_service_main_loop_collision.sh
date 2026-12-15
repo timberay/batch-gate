@@ -37,7 +37,7 @@ export KILL_GRACE_SEC=1
 # ------------------------------------------------------------------
 # B1a: main loop dispatches svc-collision, --service for SAME svc refused
 # ------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 export LOG_DIR="$PROJECT_ROOT/logs/test"
 mkdir -p "$LOG_DIR"
@@ -139,7 +139,7 @@ cleanup_test_db "$TEST_DB"
 # (Regression for existing cap-message diagnostic — ensures the new
 # guard doesn't accidentally mask the cap-reached error path.)
 # ------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 LOCK_FILE="${TEST_DB}.lock"
 rm -f "$LOCK_FILE"

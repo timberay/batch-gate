@@ -5,7 +5,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: dedup by run_id, not by 23h timestamp ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-a',1),('svc-b',1);"
 

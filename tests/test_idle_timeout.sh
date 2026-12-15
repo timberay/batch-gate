@@ -23,7 +23,7 @@ echo ""
 echo "[Case 0] Unit test: get_descendant_pids"
 
 # Spawn a parent that spawns a child that spawns a grandchild
-bash -c 'bash -c "sleep 60" & sleep 60' &
+RAO_TEST_RUN="$TMPDIR/case0" bash -c 'bash -c "sleep 60" & sleep 60' &
 PARENT_PID=$!
 sleep 1
 
@@ -38,8 +38,7 @@ else
 fi
 
 # Cleanup
-kill -- -$PARENT_PID 2>/dev/null
-kill $PARENT_PID 2>/dev/null
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/case0"
 wait $PARENT_PID 2>/dev/null
 
 # --- Unit Test: get_tree_cpu_time ---
@@ -121,7 +120,7 @@ fi
 # ===========================================
 
 # 1. Setup Test Environment using test_helper
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # Create a temp scheduler copy with sleep 120 instead of sleep 2 (so idle detection can trigger)
@@ -132,6 +131,7 @@ TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_XXXXXX.sh")
 # samples, satisfying the idle detection condition: CURRENT_CPU == LAST_CPU && CURRENT_CPU > 0.
 sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c '"'"'x=1; while [ $x -le 10000 ]; do x=$((x+1)); done; sleep 120'"'"'|' \
     "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
+cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TEMP_SCHEDULER"
 
 # --- Integration Test: Idle Hang triggers TIMEOUT ---
@@ -148,7 +148,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=200
 
-timeout 60s bash "$TEMP_SCHEDULER" &
+RAO_TEST_RUN="$TMPDIR/case1" timeout 60s bash "$TEMP_SCHEDULER" &
 SCHEDULER_PID=$!
 
 sleep 45 # Wait for idle timeout to trigger (15s + scheduler intervals + kill_process_tree grace period + buffer)
@@ -168,8 +168,8 @@ wait $SCHEDULER_PID 2>/dev/null
 # run_id-based dedup, the scheduler may re-dispatch a still-idle service in
 # a fresh run between idle-timeout kill and our SIGTERM, leaving a wrapper
 # subshell — which has `trap '' SIGTERM` — orphaned and holding the flock
-# FD. Match by the temp scheduler path so we only target this test's tree.
-pkill -KILL -f "$TEMP_SCHEDULER" 2>/dev/null
+# FD. Match by this case's RAO_TEST_RUN marker so we only target our own tree.
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/case1"
 sleep 1
 
 # --- Integration Test: JOB_IDLE_TIMEOUT=0 disables idle detection ---
@@ -186,7 +186,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=200
 
-timeout 30s bash "$TEMP_SCHEDULER" &
+RAO_TEST_RUN="$TMPDIR/case2" timeout 30s bash "$TEMP_SCHEDULER" &
 SCHEDULER_PID=$!
 
 sleep 20
@@ -201,7 +201,7 @@ fi
 
 kill $SCHEDULER_PID 2>/dev/null
 wait $SCHEDULER_PID 2>/dev/null
-pkill -KILL -f "$TEMP_SCHEDULER" 2>/dev/null
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/case2"
 sleep 1
 
 # --- Integration Test: Pure sleep (0 CPU) triggers idle timeout ---
@@ -215,6 +215,7 @@ sqlite3 "$TEST_DB" "INSERT INTO services (container_name, priority, is_active) V
 TEMP_SCHEDULER_ZEROCPU=$(mktemp "$BIN_DIR/scheduler_test_zerocpu_XXXXXX.sh")
 sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 120"|' \
     "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER_ZEROCPU"
+cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER_ZEROCPU" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TEMP_SCHEDULER_ZEROCPU"
 
 export JOB_IDLE_TIMEOUT=15
@@ -224,7 +225,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=200
 
-timeout 60s bash "$TEMP_SCHEDULER_ZEROCPU" &
+RAO_TEST_RUN="$TMPDIR/case3" timeout 60s bash "$TEMP_SCHEDULER_ZEROCPU" &
 SCHEDULER_PID=$!
 
 sleep 45
@@ -240,7 +241,7 @@ fi
 
 kill $SCHEDULER_PID 2>/dev/null
 wait $SCHEDULER_PID 2>/dev/null
-pkill -KILL -f "$TEMP_SCHEDULER_ZEROCPU" 2>/dev/null
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/case3"
 sleep 1
 rm -f "$TEMP_SCHEDULER_ZEROCPU"
 

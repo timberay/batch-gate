@@ -17,7 +17,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: drain_bg_jobs terminates tracked jobs and updates DB ==="
 
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 # Short kill-grace so the test does not block on the SIGTERM→SIGKILL gap.
 export KILL_GRACE_SEC=1
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-x',1);"
@@ -93,7 +93,7 @@ echo "--- Stale RUNNING regression: window-close path no longer leaves zombies -
 # (a) no RUNNING job row remains, (b) opening the next run does not see any
 # leftover in-flight state, and (c) the service is eligible again — but
 # safely, because the old row is terminal.
-TEST_DB2=$(setup_test_db); export DB_PATH="$TEST_DB2"
+TEST_DB2=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB2"
 export KILL_GRACE_SEC=1
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-y',1);"
 unset BG_PIDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE

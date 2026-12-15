@@ -27,7 +27,7 @@ SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"
 # --------------------------------------------------------------------
 # PA1: REFUSE — main loop running on this DB
 # --------------------------------------------------------------------
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('pa-svc-a',1),('pa-svc-b',1);"
 
 # Launch a real scheduler in background with always-open window so it grabs the
@@ -94,7 +94,7 @@ cleanup_test_db "$TEST_DB"
 # --------------------------------------------------------------------
 echo ""
 echo "--- PA2: PROCEED (no live scheduler, seeded RUNNING state) ---"
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('pa-svc-c',1);"
 $DB_QUERY "INSERT INTO runs(started_at, status, triggered_by, total_services)
            VALUES (datetime('now','localtime'), 'RUNNING', 'auto', 1);"
@@ -124,7 +124,7 @@ cleanup_test_db "$TEST_DB"
 # --------------------------------------------------------------------
 echo ""
 echo "--- PA2': PROCEED past stale lock file (dead PID) ---"
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('pa-svc-d',1);"
 
 # Plant a lock file with a recycled-but-dead PID: spawn a no-op child,
@@ -155,7 +155,7 @@ rm -f "${TEST_DB}.lock"
 # --------------------------------------------------------------------
 echo ""
 echo "--- PA3: NO-OP (no live scheduler, empty DB) ---"
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 
 PURGE_OUT=$("$SCHEDULER" --purge-all 2>&1)
 PURGE_EXIT=$?

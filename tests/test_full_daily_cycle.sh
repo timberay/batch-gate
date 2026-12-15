@@ -57,7 +57,7 @@ cleanup() {
 trap cleanup EXIT
 
 # --- 1. Set up isolated DB with 3 active services -------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -84,7 +84,7 @@ export MAX_CONCURRENT_JOBS=3
 # sleep 2 task uses no CPU and could trip JOB_IDLE_TIMEOUT defaults).
 export JOB_IDLE_TIMEOUT=0
 
-TMP_LOG=$(mktemp /tmp/test_full_daily_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_full_daily_cycle.XXXXXX.log")
 
 timeout 30s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!

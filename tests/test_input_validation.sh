@@ -2,6 +2,7 @@
 # tests/test_input_validation.sh
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_ROOT/tests/test_helper.sh"
 source "$PROJECT_ROOT/bin/common.sh"
 
 PASS=0

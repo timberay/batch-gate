@@ -93,7 +93,7 @@ poll_db() {
 # Setup: isolated DB with two services. svc-flaky is the one we'll fail in
 # run #1; svc-good is the control that completes normally.
 # ---------------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -184,7 +184,7 @@ export MAX_CONCURRENT_JOBS=3
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1
 
-TMP_LOG=$(mktemp /tmp/test_failed_then_retry_next_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_failed_then_retry_next_cycle.XXXXXX.log")
 
 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!

@@ -6,6 +6,67 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"
 
+# Process Helpers
+# SIGKILL every process whose initial environment contains "$1" (a NAME=VALUE
+# marker this test put there), including ones reparented to init. Matching the
+# marker instead of the command line never hits another run of the same script.
+kill_marked_processes() {
+    local marker="$1" file pid try
+    local -a pids
+    for ((try = 0; try < 50; try++)); do
+        pids=()
+        while IFS= read -r file; do
+            pid="${file//[!0-9]/}"
+            [ "$pid" = "$$" ] || pids+=("$pid")
+        done < <(grep -lszF -e "$marker" /proc/[0-9]*/environ)
+        [ "${#pids[@]}" -eq 0 ] && return 0
+        kill -KILL "${pids[@]}" 2>/dev/null
+        sleep 0.1
+    done
+    echo "[Error] Processes still alive for marker '$marker': ${pids[*]}" >&2
+    return 1
+}
+
+# Sandbox
+# Sourcing this file re-runs the calling test inside a private copy of
+# bin/, sql/ and tests/ (no .env, data/ or logs/), then exits with its status.
+# Only the copy's own path marks a test as already isolated, so an inherited
+# RAO_TEST_SANDBOX cannot make a test run against the real checkout.
+run_in_sandbox() {
+    local test_file="$1"
+    shift
+
+    # bin/monitor.sh tries to install sysstat as soon as it is sourced.
+    if ! command -v iostat >/dev/null; then
+        echo "[Error] iostat not found; refusing to run $test_file because bin/monitor.sh would try to install it. Install 'sysstat' first." >&2
+        exit 1
+    fi
+
+    umask 077
+    sandbox="$(mktemp -d "${TMPDIR:-/tmp}/rao-test.XXXXXX")" || exit 1
+    trap 'trap "" INT TERM HUP; kill_marked_processes "RAO_TEST_SANDBOX=$sandbox/"; rm -rf -- "$sandbox"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+
+    mkdir -p "$sandbox/home" "$sandbox/tmp" "$sandbox/project/data" "$sandbox/project/logs" &&
+        cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$PROJECT_ROOT/tests" "$sandbox/project/" || exit 1
+
+    # Run in the background so signals are handled at once; --default-signal
+    # undoes the SIGINT/SIGQUIT ignore that bash gives background children.
+    env --default-signal -C "$sandbox/project" \
+        RAO_TEST_SANDBOX="$sandbox/project" \
+        HOME="$sandbox/home" TMPDIR="$sandbox/tmp" \
+        DB_PATH="$sandbox/project/data/scheduler.db" LOG_DIR="$sandbox/project/logs" \
+        bash "$sandbox/project/tests/$(basename "$test_file")" "$@" &
+    wait "$!"
+    exit "$?"
+}
+
+if [ -z "${RAO_TEST_SANDBOX:-}" ] || ! [ "$RAO_TEST_SANDBOX" -ef "$PROJECT_ROOT" ]; then
+    run_in_sandbox "${BASH_SOURCE[1]}" "$@"
+fi
+
 # Global test flags
 PASS=0
 FAIL=0
@@ -40,12 +101,18 @@ assert_exit_code() {
 }
 
 # DB Setup Helpers
+# Prints the DB path only after a successful init. Callers must stop on failure
+# (TEST_DB=$(setup_test_db) || exit 1): an empty path would fall back to the
+# default DB.
 setup_test_db() {
-    local test_name=$(basename "$0" .sh)
-    local test_db="$PROJECT_ROOT/data/${test_name}_$$.db"
+    local test_db
+    test_db="$PROJECT_ROOT/data/$(basename "$0" .sh)_$$.db"
+    mkdir -p "$PROJECT_ROOT/data" || return 1
     rm -f "$test_db" "${test_db}-shm" "${test_db}-wal"
-    sqlite3 "$test_db" < "$PROJECT_ROOT/sql/init_db.sql"
-    export DB_PATH="$test_db"
+    if ! sqlite3 -bail "$test_db" < "$PROJECT_ROOT/sql/init_db.sql" >&2; then
+        echo "[Error] Test DB initialization failed: $test_db" >&2
+        return 1
+    fi
     echo "$test_db"
 }
 

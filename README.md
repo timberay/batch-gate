@@ -186,8 +186,25 @@ You can change rules in the `.env` file. The helper reads this file every time i
 ```
 
 ## Running Tests
-Run these games to make sure the helper is working:
+Run every test, one at a time:
 ```bash
+bash tests/run_all.sh
+```
+It prints one verdict with the exit code per file and exits non-zero if any test
+fails, is missing, or is not listed in `tests/run_all.sh`. When you add a test, add
+its name to that list.
+
+Each test runs in its own private copy of `bin/`, `sql/` and `tests/` under
+`${TMPDIR:-/tmp}/rao-test.*`, with its own database, logs, `HOME` and `TMPDIR`. Your
+`.env`, `data/`, `logs/` and running schedulers are not touched, and the copy and any
+leftover test processes are removed when the test ends or is interrupted. Tests need
+`iostat` (package `sysstat`) and refuse to start without it.
+
+You can also run a single game:
+```bash
+# Test Harness
+./tests/test_harness_isolation.sh       # Check tests run isolated, stop on DB init failure, clean up when aborted, and run_all.sh catches missing/failing/unlisted tests
+
 # Resource Monitoring
 ./tests/test_monitor.sh                 # Check all 10 resource metrics and thresholds
 ./tests/test_threshold_boundary.sh      # Check check_thresholds -gt boundary semantics (at LIMIT = safe, LIMIT+1 = breach)
@@ -279,7 +296,10 @@ Recommended drain procedure before upgrading:
 
 If you cannot drain (e.g. an unattended crash left RUNNING rows behind),
 the `[Migration]` warning will tell you how many rows were affected. If
-the underlying processes are still running, terminate them manually
-(`pkill -f <indexer>`); otherwise wait — `KILL_GRACE_SEC` and the stale
+the underlying processes are still running, terminate them manually: look
+up each PID recorded in the `jobs` table, confirm with
+`ps -o pid,user,lstart,args -p <pid>` that it is the job you expect, then
+`kill -TERM <pid>`. Do not kill by name pattern — it can hit unrelated
+processes. Otherwise wait — `KILL_GRACE_SEC` and the stale
 auto-expire path (2 × `JOB_TIMEOUT_SEC`) will eventually mark them
 TIMEOUT without attempting a kill.

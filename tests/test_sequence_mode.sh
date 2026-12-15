@@ -9,7 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 echo "[Test] Sequential Execution Mode Test Started..."
 
 # 1. Setup Isolated Test DB
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"

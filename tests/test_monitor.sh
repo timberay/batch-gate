@@ -4,6 +4,7 @@
 # Resource Monitoring Unit Test
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_ROOT/tests/test_helper.sh"
 source "$PROJECT_ROOT/bin/monitor.sh"
 
 BG_PIDS=()

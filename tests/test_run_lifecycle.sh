@@ -4,7 +4,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: run lifecycle helpers ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # Source scheduler with --no-run guard so we get the helpers without the main loop
@@ -64,7 +64,7 @@ RUN3=$(run_open_if_none auto)
 cleanup_test_db "$TEST_DB"
 
 echo "--- triggered_by accepts auto / manual / init ---"
-TEST_DB2=$(setup_test_db); export DB_PATH="$TEST_DB2"
+TEST_DB2=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB2"
 RID_A=$(run_open_if_none auto); run_close "$RID_A" COMPLETED
 RID_M=$(run_open_if_none manual); run_close "$RID_M" COMPLETED
 RID_I=$(run_open_if_none init); run_close "$RID_I" COMPLETED
@@ -85,7 +85,7 @@ fi
 cleanup_test_db "$TEST_DB2"
 
 echo "--- existing RUNNING row is honored (recovery semantics) ---"
-TEST_DB3=$(setup_test_db); export DB_PATH="$TEST_DB3"
+TEST_DB3=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB3"
 $DB_QUERY "INSERT INTO runs(started_at, status, triggered_by, total_services) \
            VALUES (datetime('now','localtime'), 'RUNNING', 'auto', 0);"
 EXISTING_ID=$($DB_QUERY "SELECT id FROM runs WHERE status='RUNNING';")
@@ -99,7 +99,7 @@ cleanup_test_db "$TEST_DB3"
 echo "--- Window-entry / natural-completion wiring ---"
 
 # Wiring test uses a separate DB to avoid interference with earlier asserts.
-TEST_DB4=$(setup_test_db); export DB_PATH="$TEST_DB4"
+TEST_DB4=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB4"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-a'),('svc-b');"
 
 # Simulate "window entry" — main loop calls run_open_if_none(auto)
@@ -121,7 +121,7 @@ assert_eq "natural completion sets completed_count=2" "2" "$C"
 cleanup_test_db "$TEST_DB4"
 
 echo "--- Window-exit / PARTIAL wiring ---"
-TEST_DB5=$(setup_test_db); export DB_PATH="$TEST_DB5"
+TEST_DB5=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB5"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-a'),('svc-b');"
 
 # Open a run, complete only one of two services, then close PARTIAL

@@ -33,7 +33,7 @@ trap cleanup EXIT
 # Case 1: --status on fresh DB
 # -----------------------------------------------------------------------
 echo "=== Case 1: --status on fresh DB ==="
-SMOKE_DB=$(setup_test_db)
+SMOKE_DB=$(setup_test_db) || exit 1
 export DB_PATH="$SMOKE_DB"
 OUT=$("$PROJECT_ROOT/bin/scheduler.sh" --status 2>&1)
 RC=$?
@@ -45,7 +45,7 @@ cleanup_test_db "$SMOKE_DB"
 # Case 2: --service stub_container creates a job row
 # -----------------------------------------------------------------------
 echo "=== Case 2: --service path creates a job row ==="
-SMOKE_DB=$(setup_test_db)
+SMOKE_DB=$(setup_test_db) || exit 1
 export DB_PATH="$SMOKE_DB"
 "$PROJECT_ROOT/bin/db_query.sh" "INSERT INTO services (container_name, priority) VALUES ('stub-svc', 1);" >/dev/null
 
@@ -54,6 +54,7 @@ export DB_PATH="$SMOKE_DB"
 TMP_SCHED="$PROJECT_ROOT/bin/scheduler_smoke_$$.sh"
 sed 's|^run_indexing_task() {.*|run_indexing_task() { sleep 1; return 0;|' \
     "$PROJECT_ROOT/bin/scheduler.sh" > "$TMP_SCHED"
+cmp -s "$PROJECT_ROOT/bin/scheduler.sh" "$TMP_SCHED" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TMP_SCHED"
 
 DB_PATH="$SMOKE_DB" timeout 15s "$TMP_SCHED" --service stub-svc >/dev/null 2>&1
@@ -69,13 +70,14 @@ cleanup_test_db "$SMOKE_DB"
 # Case 3: Main loop opens run + closes COMPLETED naturally
 # -----------------------------------------------------------------------
 echo "=== Case 3: Main loop COMPLETED close ==="
-SMOKE_DB=$(setup_test_db)
+SMOKE_DB=$(setup_test_db) || exit 1
 export DB_PATH="$SMOKE_DB"
 "$PROJECT_ROOT/bin/db_query.sh" "INSERT INTO services (container_name) VALUES ('stub-a'),('stub-b');" >/dev/null
 
 TMP_SCHED="$PROJECT_ROOT/bin/scheduler_smoke_$$.sh"
 sed 's|^run_indexing_task() {.*|run_indexing_task() { sleep 1; return 0;|' \
     "$PROJECT_ROOT/bin/scheduler.sh" > "$TMP_SCHED"
+cmp -s "$PROJECT_ROOT/bin/scheduler.sh" "$TMP_SCHED" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TMP_SCHED"
 
 # Window that includes "now" so the loop will admit jobs.
@@ -83,7 +85,7 @@ NOW_HM=$(date +%H:%M)
 END_HM=$(date -d "+5 minutes" +%H:%M)
 
 DB_PATH="$SMOKE_DB" RESOURCE_THRESHOLD=100 CHECK_INTERVAL=2 START_TIME="$NOW_HM" END_TIME="$END_HM" \
-    "$TMP_SCHED" >/tmp/smoke_c3.log 2>&1 &
+    "$TMP_SCHED" >"$TMPDIR/smoke_c3.log" 2>&1 &
 SCHED_PID=$!
 
 # Poll for the run to close COMPLETED
@@ -105,7 +107,7 @@ cleanup_test_db "$SMOKE_DB"
 # Case 4: PARTIAL on window exit (the integration path uncovered by unit tests)
 # -----------------------------------------------------------------------
 echo "=== Case 4: Main loop PARTIAL on window exit ==="
-SMOKE_DB=$(setup_test_db)
+SMOKE_DB=$(setup_test_db) || exit 1
 export DB_PATH="$SMOKE_DB"
 "$PROJECT_ROOT/bin/db_query.sh" "INSERT INTO services (container_name) VALUES ('slow-a'),('slow-b'),('slow-c');" >/dev/null
 
@@ -113,6 +115,7 @@ export DB_PATH="$SMOKE_DB"
 TMP_SCHED="$PROJECT_ROOT/bin/scheduler_smoke_$$.sh"
 sed 's|^run_indexing_task() {.*|run_indexing_task() { sleep 30; return 0;|' \
     "$PROJECT_ROOT/bin/scheduler.sh" > "$TMP_SCHED"
+cmp -s "$PROJECT_ROOT/bin/scheduler.sh" "$TMP_SCHED" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TMP_SCHED"
 
 # Tight window: starts now, ends in ~20s, so the main loop will exit window
@@ -124,7 +127,7 @@ NOW_S=$(date +%s)
 
 DB_PATH="$SMOKE_DB" RESOURCE_THRESHOLD=100 CHECK_INTERVAL=3 MAX_CONCURRENT_JOBS=1 \
     START_TIME="$NOW_HM" END_TIME="$END_HM" \
-    "$TMP_SCHED" >/tmp/smoke_c4.log 2>&1 &
+    "$TMP_SCHED" >"$TMPDIR/smoke_c4.log" 2>&1 &
 SCHED_PID=$!
 
 # Wait until 5 seconds past the window end, then poll briefly for PARTIAL.
@@ -145,10 +148,10 @@ if [ "$STATUS" = "PARTIAL" ]; then
 else
     fail "run did not reach PARTIAL (got: $STATUS)"
     echo "--- last 20 lines of scheduler log ---"
-    tail -20 /tmp/smoke_c4.log
+    tail -20 "$TMPDIR/smoke_c4.log"
 fi
 
-rm -f "$TMP_SCHED" /tmp/smoke_c3.log /tmp/smoke_c4.log
+rm -f "$TMP_SCHED" "$TMPDIR/smoke_c3.log" "$TMPDIR/smoke_c4.log"
 cleanup_test_db "$SMOKE_DB"
 
 # -----------------------------------------------------------------------

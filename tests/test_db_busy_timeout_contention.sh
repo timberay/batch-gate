@@ -100,7 +100,7 @@ trap cleanup EXIT
 spawn_lock_holder() {
     local DB="$1"
     local HOLD="$2"
-    TMP_HOG_LOG=$(mktemp /tmp/d3_lockhog.XXXXXX.log)
+    TMP_HOG_LOG=$(mktemp "$TMPDIR/d3_lockhog.XXXXXX.log")
     # Use heredoc on stdin. The background process inherits the cwd and
     # env we set above. .bail on makes any earlier error abort the script
     # so the COMMIT never accidentally runs with the lock un-held.
@@ -125,7 +125,7 @@ SQL
 # in D3c. Cap is generous so the three parallel --service calls in D3c are
 # not throttled by the cap (cap is exercised by other tests).
 # ---------------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 export START_TIME=00:00
 export END_TIME=23:59
@@ -148,7 +148,7 @@ PRE_ROWS=$($DB_QUERY "SELECT COUNT(*) FROM services;")
 
 spawn_lock_holder "$TEST_DB" 3
 
-TMP_STDERR=$(mktemp /tmp/d3a_stderr.XXXXXX.log)
+TMP_STDERR=$(mktemp "$TMPDIR/d3a_stderr.XXXXXX.log")
 T0=$(date +%s.%N)
 RESULT=$($DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('contender-d3a', 1, 1);" 2>"$TMP_STDERR")
 RC=$?
@@ -213,7 +213,7 @@ TMP_STDERR=""; TMP_HOG_LOG=""
 # affect D3b's assertions, but a fresh DB is cleaner and matches the
 # isolation pattern other tests use).
 cleanup_test_db "$TEST_DB"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # ---------------------------------------------------------------------------
@@ -226,7 +226,7 @@ echo "--- D3b: a sub-second busy_timeout DOES fail against the same hold ---"
 
 spawn_lock_holder "$TEST_DB" 3
 
-TMP_STDERR=$(mktemp /tmp/d3b_stderr.XXXXXX.log)
+TMP_STDERR=$(mktemp "$TMPDIR/d3b_stderr.XXXXXX.log")
 T0=$(date +%s.%N)
 # Deliberately do NOT use db_query.sh — invoke sqlite3 directly with a
 # short timeout to bypass the wrapper's 10 s default.
@@ -267,7 +267,7 @@ rm -f "$TMP_STDERR" "$TMP_HOG_LOG"
 TMP_STDERR=""; TMP_HOG_LOG=""
 
 cleanup_test_db "$TEST_DB"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # ---------------------------------------------------------------------------
@@ -295,9 +295,9 @@ $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
 
 # Per-invocation log files so we can grep each stderr independently
 # and surface diagnostics on failure.
-TMP_A=$(mktemp /tmp/d3c_a.XXXXXX.log)
-TMP_B=$(mktemp /tmp/d3c_b.XXXXXX.log)
-TMP_C=$(mktemp /tmp/d3c_c.XXXXXX.log)
+TMP_A=$(mktemp "$TMPDIR/d3c_a.XXXXXX.log")
+TMP_B=$(mktemp "$TMPDIR/d3c_b.XXXXXX.log")
+TMP_C=$(mktemp "$TMPDIR/d3c_c.XXXXXX.log")
 
 # Override LOG_DIR so the scheduler's own log() helper doesn't fight
 # for the real logs/ tree. The directory is created on demand.

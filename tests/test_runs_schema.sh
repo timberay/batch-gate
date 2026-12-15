@@ -10,7 +10,7 @@ TEST_DB="$PROJECT_ROOT/data/runs_schema_$$.db"
 rm -f "$TEST_DB" "${TEST_DB}-shm" "${TEST_DB}-wal"
 
 # Simulate an old DB by creating jobs WITHOUT run_id and no runs table
-sqlite3 "$TEST_DB" <<'OLD_SCHEMA'
+sqlite3 -bail "$TEST_DB" <<'OLD_SCHEMA' || exit 1
 CREATE TABLE services (id INTEGER PRIMARY KEY AUTOINCREMENT, container_name TEXT UNIQUE NOT NULL, priority INTEGER DEFAULT 0, is_active INTEGER DEFAULT 1);
 CREATE TABLE jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

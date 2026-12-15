@@ -85,7 +85,7 @@ poll_db() {
 # C1a — Active service added mid-cycle gets dispatched and completes in run #1
 # ---------------------------------------------------------------------------
 echo "--- C1a: active service added mid-cycle ---"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -100,7 +100,7 @@ export MAX_CONCURRENT_JOBS=3
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1
 
-TMP_LOG=$(mktemp /tmp/test_service_added_mid_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_service_added_mid_cycle.XXXXXX.log")
 
 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!
@@ -214,14 +214,14 @@ TEST_DB=""
 # Fresh DB so the assertions are not entangled with C1a's runs.
 # ---------------------------------------------------------------------------
 echo "--- C1b: inactive service added mid-cycle is ignored ---"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
     ('svc-alpha', 1, 1),
     ('svc-beta',  1, 1);"
 
-TMP_LOG=$(mktemp /tmp/test_service_added_mid_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_service_added_mid_cycle.XXXXXX.log")
 
 timeout 30s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!

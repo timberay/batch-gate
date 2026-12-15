@@ -74,10 +74,11 @@ trap cleanup EXIT
 TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_window_close_XXXXXX.sh")
 sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 120"|' \
     "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
+cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
 chmod +x "$TEMP_SCHEDULER"
 
 # --- 2. Seed an isolated DB with 3 active services -----------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -118,7 +119,7 @@ export KILL_GRACE_SEC=1
 export LOG_DIR="$PROJECT_ROOT/logs/test"
 mkdir -p "$LOG_DIR"
 
-TMP_LOG=$(mktemp /tmp/test_window_close_during_run.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_window_close_during_run.XXXXXX.log")
 
 # Total wall-time we let the scheduler run: window remainder + drain grace.
 SCHED_TIMEOUT=$((WINDOW_REMAINING + 15))
@@ -258,7 +259,7 @@ export START_TIME="00:00"
 export END_TIME="23:59"
 export CHECK_INTERVAL=1
 
-TMP_LOG_2=$(mktemp /tmp/test_window_close_during_run_phase2.XXXXXX.log)
+TMP_LOG_2=$(mktemp "$TMPDIR/test_window_close_during_run_phase2.XXXXXX.log")
 # Use the stock scheduler (sleep 2) so jobs complete naturally — we only
 # need to observe that a NEW run opens and is not blocked by the prior
 # PARTIAL row.

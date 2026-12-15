@@ -4,6 +4,7 @@
 # Scheduler Logic Unit Test (Time & Queue)
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$PROJECT_ROOT/tests/test_helper.sh"
 source "$PROJECT_ROOT/bin/scheduler.sh" --no-run
 
 echo "[Test] Scheduler Logic Test Started..."

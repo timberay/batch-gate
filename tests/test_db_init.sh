@@ -9,7 +9,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 INIT_SQL="$PROJECT_ROOT/sql/init_db.sql"
 
 # Use isolated test DB
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 trap 'cleanup_test_db "$TEST_DB"' EXIT
 
 echo "[Test] Starting Database Initialization Test..."

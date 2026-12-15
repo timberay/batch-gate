@@ -9,7 +9,7 @@ source "$PROJECT_ROOT/tests/test_helper.sh"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 
 # Setup isolated test DB
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 echo "[Test] DB Query Fixes Test Started..."

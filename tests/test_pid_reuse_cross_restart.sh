@@ -106,7 +106,7 @@ run_a5a() {
     echo "[Sub-case] A5a recovery + recycled PID"
     echo "=============================="
 
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     export DB_PATH="$TEST_DB"
     "$PROJECT_ROOT/bin/migrate_db.sh" >/dev/null 2>&1
 
@@ -137,7 +137,7 @@ run_a5a() {
     local JOB_ID
     JOB_ID=$($DB_QUERY "SELECT id FROM jobs WHERE service_id=$SVC_ID;")
 
-    TMP_LOG=$(mktemp "/tmp/test_a5a_XXXXXX.log")
+    TMP_LOG=$(mktemp "$TMPDIR/test_a5a_XXXXXX.log")
     # JOB_TIMEOUT_SEC=300 so stale-expire (2× = 600s) cannot fire and convert
     # our ORPHANED row to TIMEOUT during the 5s observation window.
     JOB_TIMEOUT_SEC=300 bash "$BIN_DIR/scheduler.sh" >"$TMP_LOG" 2>&1 &
@@ -220,7 +220,7 @@ run_a5b() {
     echo "[Sub-case] A5b stale-expire + recycled PID"
     echo "=============================="
 
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     export DB_PATH="$TEST_DB"
     "$PROJECT_ROOT/bin/migrate_db.sh" >/dev/null 2>&1
 
@@ -250,7 +250,7 @@ run_a5b() {
     local JOB_ID
     JOB_ID=$($DB_QUERY "SELECT id FROM jobs WHERE service_id=$SVC_ID;")
 
-    TMP_LOG=$(mktemp "/tmp/test_a5b_XXXXXX.log")
+    TMP_LOG=$(mktemp "$TMPDIR/test_a5b_XXXXXX.log")
     # JOB_TIMEOUT_SEC=1 -> stale window = 2s. 25h backdate is comfortably stale.
     JOB_TIMEOUT_SEC=1 bash "$BIN_DIR/scheduler.sh" >"$TMP_LOG" 2>&1 &
     SCHEDULER_PID=$!
@@ -321,7 +321,7 @@ run_a5c() {
     echo "[Sub-case] A5c recovery + matching identity, shutdown kills subshell"
     echo "=============================="
 
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     export DB_PATH="$TEST_DB"
     "$PROJECT_ROOT/bin/migrate_db.sh" >/dev/null 2>&1
 
@@ -349,7 +349,7 @@ run_a5c() {
     $DB_QUERY "INSERT INTO jobs (service_id, status, pid, pid_starttime, start_time)
                VALUES ($SVC_ID, 'RUNNING', $SUBSHELL_PID, $REAL_START, datetime('now','localtime'));"
 
-    TMP_LOG=$(mktemp "/tmp/test_a5c_XXXXXX.log")
+    TMP_LOG=$(mktemp "$TMPDIR/test_a5c_XXXXXX.log")
     # JOB_TIMEOUT_SEC=300 -> 2× = 600s, stale-expire stays out of the way.
     JOB_TIMEOUT_SEC=300 bash "$BIN_DIR/scheduler.sh" >"$TMP_LOG" 2>&1 &
     SCHEDULER_PID=$!

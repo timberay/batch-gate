@@ -5,7 +5,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: manual --service jobs leave run_id NULL ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-a');"
 

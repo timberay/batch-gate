@@ -104,7 +104,7 @@ export INODE_THRESHOLD=100
 # ---------------------------------------------------------------------------
 echo "--- D2a: slot-release granularity (cap=3, 6 services) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 for i in 1 2 3 4 5 6; do
@@ -112,7 +112,7 @@ for i in 1 2 3 4 5 6; do
 done
 
 export MAX_CONCURRENT_JOBS=3
-TMP_LOG=$(mktemp /tmp/test_cap_slot_release_d2a.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_cap_slot_release_d2a.XXXXXX.log")
 
 # Window sized so that 6 services * ~6-9s/iteration each have a chance to
 # both dispatch and reap. timeout has to cover the scheduler's natural
@@ -200,7 +200,7 @@ TMP_LOG=""
 # ---------------------------------------------------------------------------
 echo "--- D2b: serial execution (cap=1, 4 services) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 for i in 1 2 3 4; do
@@ -208,7 +208,7 @@ for i in 1 2 3 4; do
 done
 
 export MAX_CONCURRENT_JOBS=1
-TMP_LOG=$(mktemp /tmp/test_cap_slot_release_d2b.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_cap_slot_release_d2b.XXXXXX.log")
 
 timeout 75s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!
@@ -272,7 +272,7 @@ run_d2c_subcase() {
     local LABEL="$1"
     local VAL="$2"
 
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     export DB_PATH="$TEST_DB"
 
     # 5 services > 3 fallback cap, so cap is exercised.
@@ -281,7 +281,7 @@ run_d2c_subcase() {
     done
 
     export MAX_CONCURRENT_JOBS="$VAL"
-    TMP_LOG=$(mktemp /tmp/test_cap_slot_release_d2c_${LABEL}.XXXXXX.log)
+    TMP_LOG=$(mktemp "$TMPDIR/test_cap_slot_release_d2c_${LABEL}.XXXXXX.log")
 
     timeout 25s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
     SCHED_PID=$!

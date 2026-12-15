@@ -12,7 +12,7 @@ echo "[Test] Concurrency Cap Test Started..."
 # ------------------------------------------------------------------
 # Scenario A: Main-loop admission obeys cap
 # ------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 SCHEDULER="$PROJECT_ROOT/bin/scheduler.sh"
@@ -73,7 +73,7 @@ cleanup_test_db "$TEST_DB"
 # ------------------------------------------------------------------
 # Scenario B: --service (manual trigger) refuses to exceed cap
 # ------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # 3 services; 2 already RUNNING (pre-populated — no real process needed,

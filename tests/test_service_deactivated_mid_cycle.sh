@@ -111,7 +111,7 @@ stop_scheduler() {
 # is not picked up in the next cycle; snapshot reflects the lowered count.
 # ---------------------------------------------------------------------------
 echo "--- C2a: in-flight job survives deactivation; C2b: skipped in next cycle ---"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -128,7 +128,7 @@ export MAX_CONCURRENT_JOBS=1
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1
 
-TMP_LOG=$(mktemp /tmp/test_service_deactivated_mid_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_service_deactivated_mid_cycle.XXXXXX.log")
 
 timeout 90s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!
@@ -216,7 +216,7 @@ TMP_LOG=""
 # snapshotted count exceeds the actual number of jobs rows in the run.
 # ---------------------------------------------------------------------------
 echo "--- C2c: deactivate-before-dispatch in the same cycle ---"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # Three services, all initially active. MAX_CONCURRENT=1 so svc-gamma will
@@ -236,7 +236,7 @@ export MAX_CONCURRENT_JOBS=1
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1
 
-TMP_LOG=$(mktemp /tmp/test_service_deactivated_mid_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_service_deactivated_mid_cycle.XXXXXX.log")
 
 timeout 90s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!
@@ -314,7 +314,7 @@ TMP_LOG=""
 # Service is then dispatched normally in the same run.
 # ---------------------------------------------------------------------------
 echo "--- C2d: reactivation symmetry ---"
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -330,7 +330,7 @@ export MAX_CONCURRENT_JOBS=1
 export JOB_IDLE_TIMEOUT=0
 export KILL_GRACE_SEC=1
 
-TMP_LOG=$(mktemp /tmp/test_service_deactivated_mid_cycle.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_service_deactivated_mid_cycle.XXXXXX.log")
 
 timeout 90s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!

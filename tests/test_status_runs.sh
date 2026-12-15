@@ -4,7 +4,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: --status prints latest run summary header ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-a'),('svc-b');"
 $DB_QUERY "INSERT INTO runs(started_at, ended_at, status, triggered_by, total_services, completed_count, failed_count) \
@@ -45,7 +45,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- Empty DB shows '(no runs yet)' fallback ---"
 
-TEST_DB2=$(setup_test_db)
+TEST_DB2=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB2"
 $DB_QUERY "INSERT INTO services(container_name) VALUES ('svc-a');"
 OUTPUT2=$(DB_PATH="$TEST_DB2" "$SCHEDULER" --status 2>&1)

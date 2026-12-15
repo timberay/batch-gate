@@ -71,7 +71,7 @@ assert_eq "B: same-day window resolves to today's START" \
     "$TODAY 09:00:00" "$WS_SAMEDAY"
 
 # --- Part A: integration — one cycle, then idle ---------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -85,7 +85,7 @@ export RESOURCE_THRESHOLD=100
 export MAX_CONCURRENT_JOBS=3
 export JOB_IDLE_TIMEOUT=0
 
-TMP_LOG=$(mktemp /tmp/test_no_rerun_same_session.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_no_rerun_same_session.XXXXXX.log")
 
 timeout 40s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!

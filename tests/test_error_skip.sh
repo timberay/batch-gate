@@ -19,7 +19,7 @@ export END_TIME="23:59"
 echo ""
 echo "[Scenario 1] FAILED service should be skipped"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('svc_fail', 1, 1);"
@@ -44,15 +44,15 @@ BASELINE_FAIL_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_
 
 export CHECK_INTERVAL=1
 export RESOURCE_THRESHOLD=100
-timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario1" timeout 15s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
 # Reap any orphaned dispatch wrappers (subshells with `trap '' SIGTERM`)
 # and short-lived monitor children before the next scenario tries to
-# acquire the per-DB flock.
-pkill -KILL -f "$SCHEDULER --sequence" 2>/dev/null
+# acquire the per-DB flock. RAO_TEST_RUN marks only the processes started here.
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario1"
 sleep 1
 
 AFTER_FAIL_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_FAIL_ID AND run_id=1;")
@@ -76,7 +76,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "[Scenario 2] TIMEOUT service should be skipped"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('svc_timeout', 1, 1);"
@@ -96,12 +96,12 @@ $DB_QUERY "INSERT INTO jobs (service_id, run_id, status, start_time, end_time, d
 # Count rows in run 1 only — see Scenario 1 rationale.
 BASELINE_TO_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_TIMEOUT_ID AND run_id=1;")
 
-timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario2" timeout 15s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
-pkill -KILL -f "$SCHEDULER --sequence" 2>/dev/null
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario2"
 sleep 1
 
 AFTER_TO_RUN1=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_TIMEOUT_ID AND run_id=1;")
@@ -126,7 +126,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "[Scenario 3] FAILED job from prior run should not block re-selection"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES ('svc_old_fail', 1, 1);"
@@ -142,11 +142,12 @@ $DB_QUERY "INSERT INTO jobs (service_id, status, start_time, end_time, duration,
                    datetime('now', 'localtime', '-24 hours'),
                    1, 'Pre-seeded old FAILED for test');"
 
-timeout 15s "$SCHEDULER" --sequence &
+RAO_TEST_RUN="$TMPDIR/scenario3" timeout 15s "$SCHEDULER" --sequence &
 SCHEDULER_PID=$!
 sleep 10
 kill "$SCHEDULER_PID" 2>/dev/null
 wait "$SCHEDULER_PID" 2>/dev/null
+kill_marked_processes "RAO_TEST_RUN=$TMPDIR/scenario3"
 
 NEW_JOBS=$($DB_QUERY "SELECT count(*) FROM jobs WHERE service_id=$SVC_OLD_ID AND status IN ('RUNNING', 'COMPLETED');")
 

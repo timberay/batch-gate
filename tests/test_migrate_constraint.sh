@@ -14,7 +14,7 @@ echo "=============================="
 echo ""
 echo "[Case 1] Old schema without ORPHANED/TIMEOUT gets updated"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # Recreate jobs table with OLD schema (no ORPHANED, no TIMEOUT in CHECK)
@@ -62,7 +62,7 @@ assert_eq "Pre-existing COMPLETED row preserved" "COMPLETED" "$OLD_ROW"
 echo ""
 echo "[Case 2] Current schema is a no-op (no error)"
 
-TEST_DB2=$(setup_test_db)
+TEST_DB2=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB2"
 "$PROJECT_ROOT/bin/migrate_db.sh"
 NOOP_EXIT=$?

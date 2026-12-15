@@ -5,7 +5,7 @@ source "$(dirname "$0")/test_helper.sh"
 
 echo "=== Test: open run is ABORTED on scheduler shutdown ==="
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 # Source scheduler in --no-run mode to gain helpers without firing the loop

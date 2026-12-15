@@ -11,7 +11,7 @@ source "$PROJECT_ROOT/tests/test_helper.sh"
 echo "[Test] CLI --init / --purge-all Option Test Started..."
 
 # 1. Setup isolated test DB
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 

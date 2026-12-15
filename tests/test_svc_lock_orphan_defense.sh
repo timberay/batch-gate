@@ -63,7 +63,7 @@ teardown_orphan() {
 # --------------------------------------------------------------------
 # SL1: orphan subshell holds the lock — scheduler must skip the dispatch
 # --------------------------------------------------------------------
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-locked',1);"
 
 SVC_LOCK="${TEST_DB}.svc.svc-locked.lock"
@@ -123,7 +123,7 @@ rm -f "$SVC_LOCK"
 # --------------------------------------------------------------------
 echo ""
 echo "--- SL2: dispatch resumes after the holder releases the lock ---"
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-recovers',1);"
 
 SVC_LOCK="${TEST_DB}.svc.svc-recovers.lock"
@@ -187,7 +187,7 @@ rm -f "$SVC_LOCK"
 # --------------------------------------------------------------------
 echo ""
 echo "--- SL3: no external lock → normal dispatch (no false-positive skip) ---"
-TEST_DB=$(setup_test_db); export DB_PATH="$TEST_DB"
+TEST_DB=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB"
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-normal',1);"
 
 # Lingering subshell from the prior SL2/B scheduler may still hold the

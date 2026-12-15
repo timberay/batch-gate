@@ -11,7 +11,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
 echo "[Test] PID-reuse defense in recovery and stale-expire paths..."
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 export LOG_DIR="$PROJECT_ROOT/logs/test"
 export CHECK_INTERVAL=2

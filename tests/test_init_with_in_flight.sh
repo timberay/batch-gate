@@ -47,7 +47,7 @@ mkdir -p "$LOG_DIR"
 echo ""
 echo "--- B2a: REFUSE while live scheduler is running ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 LOCK_FILE="${TEST_DB}.lock"
 rm -f "$LOCK_FILE"
@@ -135,7 +135,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- B2b: PROCEED (no live scheduler, in-flight DB state) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 LOCK_FILE="${TEST_DB}.lock"
 rm -f "$LOCK_FILE"
@@ -186,7 +186,7 @@ cleanup_test_db "$TEST_DB"
 echo ""
 echo "--- B2b': PROCEED (stale lock file, dead PID) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 LOCK_FILE="${TEST_DB}.lock"
 
@@ -224,7 +224,7 @@ rm -f "$LOCK_FILE"
 echo ""
 echo "--- B2c: NO-OP (no live scheduler, no in-flight run) ---"
 
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 LOCK_FILE="${TEST_DB}.lock"
 rm -f "$LOCK_FILE"

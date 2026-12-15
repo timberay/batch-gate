@@ -39,7 +39,7 @@ echo "[Test] --service bad-input contract (B4a–B4g)..."
 # inactive "svc-inactive" so B4d can probe the is_active=0 contract
 # without seeding any extra fixture in the middle of the test.
 # ------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 export LOG_DIR="$PROJECT_ROOT/logs/test"
 mkdir -p "$LOG_DIR"

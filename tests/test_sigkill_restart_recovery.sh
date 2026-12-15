@@ -98,7 +98,7 @@ mkdir -p "$LOG_DIR"
 # single bash invocation).
 rotate_db() {
     local TAG="$1"
-    TEST_DB=$(setup_test_db)
+    TEST_DB=$(setup_test_db) || exit 1
     local UNIQ_DB="${TEST_DB%.db}_${TAG}.db"
     mv "$TEST_DB" "$UNIQ_DB"
     mv "${TEST_DB}-shm" "${UNIQ_DB}-shm" 2>/dev/null || true
@@ -189,7 +189,7 @@ assert_eq "A4a/C1: prior job seeded as RUNNING" "RUNNING" "$PRE_JOB_STATUS"
 # Restart the scheduler. With an always-open window it will: run recovery
 # (marks dead-PID row ORPHANED, never killing anything), close the prior
 # run as ABORTED, open a new run, and re-dispatch svc-a4a.
-TMP_LOG=$(mktemp /tmp/test_sigkill_restart_a4a.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_sigkill_restart_a4a.XXXXXX.log")
 bash "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHEDULER_PID=$!
 
@@ -314,7 +314,7 @@ $DB_QUERY "INSERT INTO jobs (service_id, run_id, status, pid, pid_starttime, pro
 OLD_JOB_ID_B=$($DB_QUERY "SELECT id FROM jobs WHERE run_id=$PRIOR_RUN_ID_B AND service_id=$SVC_ID_B;")
 
 # Restart scheduler.
-TMP_LOG=$(mktemp /tmp/test_sigkill_restart_a4b.XXXXXX.log)
+TMP_LOG=$(mktemp "$TMPDIR/test_sigkill_restart_a4b.XXXXXX.log")
 bash "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG" 2>&1 &
 SCHEDULER_PID=$!
 

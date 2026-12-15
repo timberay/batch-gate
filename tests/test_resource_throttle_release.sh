@@ -124,7 +124,7 @@ stop_sched() {
 # ---------------------------------------------------------------------------
 # Seed: two services, shared DB across both phases.
 # ---------------------------------------------------------------------------
-TEST_DB=$(setup_test_db)
+TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
 $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
@@ -148,7 +148,7 @@ export JOB_IDLE_TIMEOUT=0
 # ---------------------------------------------------------------------------
 echo "--- Phase 1: RESOURCE_THRESHOLD=0 -> dispatch must be throttled ---"
 
-TMP_LOG_P1=$(mktemp /tmp/test_resource_throttle_p1.XXXXXX.log)
+TMP_LOG_P1=$(mktemp "$TMPDIR/test_resource_throttle_p1.XXXXXX.log")
 
 RESOURCE_THRESHOLD=0 timeout 30s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P1" 2>&1 &
 SCHED_PID=$!
@@ -216,7 +216,7 @@ echo "[Info] Phase 1: max run id after throttled window = $RUN_AFTER_P1"
 # ---------------------------------------------------------------------------
 echo "--- Phase 2: RESOURCE_THRESHOLD=100 -> dispatch must resume ---"
 
-TMP_LOG_P2=$(mktemp /tmp/test_resource_throttle_p2.XXXXXX.log)
+TMP_LOG_P2=$(mktemp "$TMPDIR/test_resource_throttle_p2.XXXXXX.log")
 
 RESOURCE_THRESHOLD=100 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P2" 2>&1 &
 SCHED_PID=$!
