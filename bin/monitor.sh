@@ -61,34 +61,33 @@ check_monitor_deps() {
 # be taken (tool missing or failing, no valid sample) they print nothing and
 # return 1, so a failure is never mistaken for a reading of 0.
 
-# CPU Usage calculated via 'vmstat' (using 2nd iteration for current load)
+# CPU usage and I/O wait percentage from one 'vmstat' sample, as "CPU IOWAIT"
+get_cpu_and_iowait() {
+    # 2nd iteration of vmstat provides current interval average
+    # Dynamically find the "id" (Idle) and "wa" (Wait) columns from the header (Line 2)
+    local SAMPLE
+    SAMPLE=$(set -o pipefail; timeout 5 vmstat 1 2 | awk '
+        NR==2 { for(i=1; i<=NF; i++) { if($i=="id") id=i; if($i=="wa") wa=i } }
+        NR > 2 { val=$id " " $wa }
+        END { print val }
+    ') || return 1
+    [[ $SAMPLE =~ ^([0-9]+)\ ([0-9]+)$ ]] || return 1
+    echo "$((100 - BASH_REMATCH[1])) ${BASH_REMATCH[2]}"
+}
+
+# CPU usage only
 get_cpu_usage() {
-    # 2nd iteration of vmstat provides current interval average
-    # Dynamically find the "id" (Idle) column index from the header (Line 2)
-    local IDLE
-    IDLE=$(set -o pipefail; timeout 5 vmstat 1 2 | awk '
-        NR==2 { for(i=1; i<=NF; i++) if($i=="id") {col=i; break} }
-        NR > 2 { val=$col }
-        END { print val }
-    ') || return 1
-    [[ $IDLE =~ ^[0-9]+$ ]] || return 1
-    echo "$((100 - IDLE))"
+    local SAMPLE
+    SAMPLE=$(get_cpu_and_iowait) || return 1
+    echo "${SAMPLE% *}"
 }
 
-# I/O Wait Percentage via 'vmstat'
+# I/O wait percentage only
 get_iowait() {
-    # 2nd iteration of vmstat provides current interval average
-    # Dynamically find the "wa" (Wait) column index from the header (Line 2)
-    local WAIT
-    WAIT=$(set -o pipefail; timeout 5 vmstat 1 2 | awk '
-        NR==2 { for(i=1; i<=NF; i++) if($i=="wa") {col=i; break} }
-        NR > 2 { val=$col }
-        END { print val }
-    ') || return 1
-    [[ $WAIT =~ ^[0-9]+$ ]] || return 1
-    echo "$WAIT"
+    local SAMPLE
+    SAMPLE=$(get_cpu_and_iowait) || return 1
+    echo "${SAMPLE#* }"
 }
-
 
 # CPU Load Average (1 min) converted to score (0-100+)
 get_cpu_load_average() {

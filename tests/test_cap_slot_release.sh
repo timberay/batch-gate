@@ -347,6 +347,7 @@ else
     echo "--- log tail ---"; tail -20 "$TMP_LOG"
 fi
 expect_manual_refused d2c 0/0
+assert_eq "d2c: nothing was measured while the cap blocked" "0" "$(grep -cF "[Reading]" "$TMP_LOG")"
 assert_eq "d2c: no job row for the waiting service" "0" "$(count_jobs "s.container_name='d2c-new'")"
 finish_held
 
@@ -360,6 +361,7 @@ else
     echo "--- log tail ---"; tail -20 "$TMP_LOG"
 fi
 expect_manual_refused d2d 3/3
+assert_eq "d2d: nothing was measured while the cap blocked" "0" "$(grep -cF "[Reading]" "$TMP_LOG")"
 assert_eq "d2d: no job row for the waiting service" "0" "$(count_jobs "s.container_name='d2d-new'")"
 finish_held
 

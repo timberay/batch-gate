@@ -256,7 +256,8 @@ mkdir "$FAKE_TOOLS"
 # An idle host: every tool prints a valid sample and exits with $FAKE_RC.
 cat > "$FAKE_TOOLS/vmstat" <<'FAKE'
 #!/bin/bash
-printf 'procs cpu\n r b us sy id wa\n 0 0 0 0 100 0\n 0 0 0 0 100 0\n'
+echo call >> "$TMPDIR/vmstat_calls"
+printf 'procs cpu\n r b us sy id wa\n 0 0 0 0 100 0\n 0 0 0 0 %s\n' "${FAKE_IDLE_WAIT:-100 0}"
 exit "$FAKE_RC"
 FAKE
 cat > "$FAKE_TOOLS/iostat" <<'FAKE'
@@ -271,6 +272,12 @@ for fn in get_cpu_usage get_iowait get_diskio_usage; do
     OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=1 DISK_DEVICE=sda; export FAKE_RC DISK_DEVICE; "$fn")
     assert_eq "$fn when its tool fails: no value, failure" " rc=1" "$OUT rc=$?"
 done
+rm -f "$TMPDIR/vmstat_calls"
+OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=0 FAKE_IDLE_WAIT="60 7"; export FAKE_RC FAKE_IDLE_WAIT; get_cpu_and_iowait)
+assert_eq "get_cpu_and_iowait: CPU and I/O wait of the last sample" "40 7 rc=0" "$OUT rc=$?"
+assert_eq "get_cpu_and_iowait runs vmstat once" "1" "$(wc -l < "$TMPDIR/vmstat_calls")"
+OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=0 FAKE_IDLE_WAIT="60 -"; export FAKE_RC FAKE_IDLE_WAIT; get_cpu_and_iowait)
+assert_eq "get_cpu_and_iowait with one value missing: no value, failure" " rc=1" "$OUT rc=$?"
 OUT=$(PATH="$FAKE_TOOLS:$PATH" FAKE_RC=0 DISK_DEVICE=sdz; export FAKE_RC DISK_DEVICE; get_diskio_usage)
 assert_eq "get_diskio_usage without a sample for the disk: failure" " rc=1" "$OUT rc=$?"
 OUT=$(export NET_INTERFACE=nosuchif0; get_bandwidth_usage)
@@ -280,7 +287,7 @@ for tool in vmstat iostat nproc awk df; do
     printf '#!/bin/bash\nexit 1\n' > "$FAKE_TOOLS/$tool"
     chmod +x "$FAKE_TOOLS/$tool"
 done
-for fn in get_cpu_usage get_mem_usage get_disk_usage get_diskio_usage get_bandwidth_usage \
+for fn in get_cpu_and_iowait get_cpu_usage get_mem_usage get_disk_usage get_diskio_usage get_bandwidth_usage \
     get_proc_usage get_cpu_load_average get_iowait get_swap_usage get_inode_usage; do
     OUT=$(PATH="$FAKE_TOOLS:$PATH"; "$fn" 2>/dev/null)
     assert_eq "$fn when every tool fails: no value, failure" " rc=1" "$OUT rc=$?"

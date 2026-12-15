@@ -95,7 +95,7 @@ assert_eq "no sandbox is left" "0" "$(leftover_sandboxes)"
 
 echo "=== 5. pin_resource_readings makes dispatch independent of host load ==="
 # Simulated overload: this checkout's CPU reading is always over any limit.
-echo 'get_cpu_usage() { echo 999; }' >> "$CHECKOUT/bin/monitor.sh"
+echo 'get_cpu_and_iowait() { echo 999 0; }' >> "$CHECKOUT/bin/monitor.sh"
 probe_dispatch() { # $1 = line to run before the scheduler starts; sets OUT
     write_probe probe_dispatch <<PROBE
 $1

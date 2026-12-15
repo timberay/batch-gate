@@ -1119,32 +1119,34 @@ FROM services s WHERE s.is_active=1;")
             elif ! valid_id "$NEXT_SERVICE_ID" || ! validate_name "$CONTAINER_NAME" 2>/dev/null; then
                 log "[Error] The next service has an invalid name or id. Not starting it."
             else
-                # 4. Check Resources
-                CPU=$(get_cpu_usage)
-                MEM=$(get_mem_usage)
-                DISK=$(get_disk_usage)
-                DISKIO=$(get_diskio_usage)
-                NET=$(get_bandwidth_usage)
-                PROC=$(get_proc_usage)
-                LOAD=$(get_cpu_load_average)
-                IOWAIT=$(get_iowait)
-                SWAP=$(get_swap_usage)
-                INODE=$(get_inode_usage)
-                
-                check_thresholds "$CPU" "$MEM" "$DISK" "$DISKIO" "$NET" "$PROC" "$LOAD" "$IOWAIT" "$SWAP" "$INODE" "$THRESHOLD"
-                RESOURCE_STATE=$?
-                if [ "$RESOURCE_STATE" -eq 2 ]; then
-                    log "[Error] Cannot measure: $LAST_BYPASS_REASON. See \"What You Need\" in README.md. Container '$CONTAINER_NAME' is waiting..."
-                elif [ "$RESOURCE_STATE" -ne 0 ]; then
-                    log "Resource limit exceeded: $LAST_BYPASS_REASON. Container '$CONTAINER_NAME' is waiting..."
+                # 4. Concurrency cap and sequence mode come before the resource
+                #    check, so nothing is measured while no job may start. The
+                #    cap is a fast-path count check here (race-protected by the
+                #    atomic INSERT below).
+                CURRENT_RUNNING=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE status='RUNNING';")
+                if [ "${CURRENT_RUNNING:-0}" -ge "$MAX_CONCURRENT" ]; then
+                    log "Concurrency cap reached: $CURRENT_RUNNING/$MAX_CONCURRENT jobs running. '$CONTAINER_NAME' is waiting..."
+                elif [[ "$MODE_SEQUENCE" == "true" ]] && [[ ${#BG_PIDS[@]} -gt 0 ]]; then
+                    log "Process check skip: Sequence mode is enabled and ${#BG_PIDS[@]} job(s) already running."
                 else
-                    # 5. Concurrency cap: fast-path count check (race-protected by atomic INSERT below)
-                    CURRENT_RUNNING=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE status='RUNNING';")
-                    if [ "${CURRENT_RUNNING:-0}" -ge "$MAX_CONCURRENT" ]; then
-                        log "Concurrency cap reached: $CURRENT_RUNNING/$MAX_CONCURRENT jobs running. '$CONTAINER_NAME' is waiting..."
+                    # 5. Check Resources (a failed reading stays empty)
+                    read -r CPU IOWAIT <<< "$(get_cpu_and_iowait)"
+                    MEM=$(get_mem_usage)
+                    DISK=$(get_disk_usage)
+                    DISKIO=$(get_diskio_usage)
+                    NET=$(get_bandwidth_usage)
+                    PROC=$(get_proc_usage)
+                    LOAD=$(get_cpu_load_average)
+                    SWAP=$(get_swap_usage)
+                    INODE=$(get_inode_usage)
+
+                    check_thresholds "$CPU" "$MEM" "$DISK" "$DISKIO" "$NET" "$PROC" "$LOAD" "$IOWAIT" "$SWAP" "$INODE" "$THRESHOLD"
+                    RESOURCE_STATE=$?
+                    if [ "$RESOURCE_STATE" -eq 2 ]; then
+                        log "[Error] Cannot measure: $LAST_BYPASS_REASON. See \"What You Need\" in README.md. Container '$CONTAINER_NAME' is waiting..."
+                    elif [ "$RESOURCE_STATE" -ne 0 ]; then
+                        log "Resource limit exceeded: $LAST_BYPASS_REASON. Container '$CONTAINER_NAME' is waiting..."
                     # 6. Double Check: Is there already a process running for this container?
-                    elif [[ "$MODE_SEQUENCE" == "true" ]] && [[ ${#BG_PIDS[@]} -gt 0 ]]; then
-                        log "Process check skip: Sequence mode is enabled and ${#BG_PIDS[@]} job(s) already running."
                     elif [[ -n "${BG_PIDS[$CONTAINER_NAME]}" ]] && kill -0 "${BG_PIDS[$CONTAINER_NAME]}" 2>/dev/null; then
                         log "Process check skip: $CONTAINER_NAME is already being indexed. Skipping..."
                     elif [[ -n "${BG_PIDS[$CONTAINER_NAME]}" ]]; then

@@ -32,6 +32,8 @@
 #      cleanly on the same DB).
 #   5. LAST_BYPASS_REASON is non-empty and surfaces in the log line.
 #   6. A failed measurement also blocks dispatch, until it succeeds again.
+#   7. One gate check runs vmstat once, and a scheduler stopped while it
+#      measures leaves no vmstat process and no lock behind.
 #
 # Notes on edges intentionally NOT covered:
 #   - "in-flight jobs continue regardless of threshold" — would require a
@@ -151,7 +153,13 @@ echo "--- Phase 1: RESOURCE_THRESHOLD=0 -> dispatch must be throttled ---"
 
 TMP_LOG_P1=$(mktemp "$TMPDIR/test_resource_throttle_p1.XXXXXX.log")
 
-RESOURCE_THRESHOLD=0 timeout 30s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P1" 2>&1 &
+# The real vmstat, leaving its PID in a file (exec keeps the PID).
+mkdir "$TMPDIR/tools"
+VMSTAT_PIDS="$TMPDIR/vmstat_pids"
+printf '#!/bin/bash\necho $$ >> "%s"\nexec "%s" "$@"\n' "$VMSTAT_PIDS" "$(command -v vmstat)" > "$TMPDIR/tools/vmstat"
+chmod +x "$TMPDIR/tools/vmstat"
+
+PATH="$TMPDIR/tools:$PATH" RESOURCE_THRESHOLD=0 timeout 30s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P1" 2>&1 &
 SCHED_PID=$!
 
 # Wait for the gate-trip log line. If this never appears within 20s, either
@@ -171,8 +179,23 @@ for _ in {1..15}; do
 done
 
 # Stop Phase 1 before asserting — gives the loop a clean boundary so we are
-# not racing a half-finished iteration.
+# not racing a half-finished iteration. Stop it during the next vmstat run, to
+# see that nothing survives a stop in the middle of a measurement.
+VMSTAT_SEEN=$(wc -l < "$VMSTAT_PIDS")
+for _ in {1..100}; do
+    [ "$(wc -l < "$VMSTAT_PIDS")" -gt "$VMSTAT_SEEN" ] && break
+    sleep 0.1
+done
+kill -0 "$(tail -1 "$VMSTAT_PIDS")" 2>/dev/null
+assert_eq "Phase 1: stopped while vmstat was running" "0" "$?"
 stop_sched
+LEFT=0
+while read -r pid; do
+    kill -0 "$pid" 2>/dev/null && LEFT=$((LEFT + 1))
+done < "$VMSTAT_PIDS"
+assert_eq "Phase 1: no vmstat process is left after the stop" "0" "$LEFT"
+flock -n "$TEST_DB.lock" true
+assert_eq "Phase 1: the scheduler lock is free after the stop" "0" "$?"
 
 # Assert the gate-trip line fired multiple times (proves repeated iterations
 # all blocked, not a single fluke).
@@ -183,6 +206,9 @@ if [ "${THROTTLE_COUNT:-0}" -ge 2 ]; then
 else
     fail "Phase 1: gate tripped only ${THROTTLE_COUNT:-0} times (expected >=2)"
 fi
+
+# CONTRACT 7: the stopped iteration had started one more vmstat run.
+assert_eq "Phase 1: vmstat ran once per gate check" "$((THROTTLE_COUNT + 1))" "$(wc -l < "$VMSTAT_PIDS")"
 
 # LAST_BYPASS_REASON is surfaced in the log line, not via the DB. Verify that
 # at least one occurrence has a non-empty reason after the colon (i.e. the
@@ -223,10 +249,11 @@ echo "--- Phase 2: RESOURCE_THRESHOLD=100 -> dispatch must resume ---"
 # Phase 1 needs real readings (memory is never 0%); from here on the host must
 # count as recovered whatever its actual load is.
 pin_resource_readings
-# Disk I/O cannot be measured while this file exists.
+# vmstat and iostat give no sample while this file exists.
 NO_SAMPLE="$TMPDIR/no_sample"
 touch "$NO_SAMPLE"
-echo "get_diskio_usage() { [ ! -e '$NO_SAMPLE' ] && echo 0; }" >> "$PROJECT_ROOT/bin/monitor.sh"
+echo "get_cpu_and_iowait() { [ ! -e '$NO_SAMPLE' ] && echo 0 0; }
+get_diskio_usage() { [ ! -e '$NO_SAMPLE' ] && echo 0; }" >> "$PROJECT_ROOT/bin/monitor.sh"
 TMP_LOG_P2=$(mktemp "$TMPDIR/test_resource_throttle_p2.XXXXXX.log")
 
 RESOURCE_THRESHOLD=100 timeout 60s "$PROJECT_ROOT/bin/scheduler.sh" >"$TMP_LOG_P2" 2>&1 &
@@ -234,10 +261,10 @@ SCHED_PID=$!
 
 # CONTRACT 6: no dispatch while a measurement fails; the same scheduler
 # dispatches once it succeeds again.
-if wait_for_log "$TMP_LOG_P2" "Cannot measure: Disk I/O" 20; then
+if wait_for_log "$TMP_LOG_P2" "Cannot measure: CPU,Disk I/O,I/O Wait\." 20; then
     pass "Phase 2: failed measurement logged"
 else
-    fail "Phase 2: never saw 'Cannot measure: Disk I/O' within 20s"
+    fail "Phase 2: never saw 'Cannot measure: CPU,Disk I/O,I/O Wait' within 20s"
 fi
 assert_eq "Phase 2: zero jobs rows while a measurement fails" "0" "$($DB_QUERY "SELECT COUNT(*) FROM jobs;")"
 rm "$NO_SAMPLE"

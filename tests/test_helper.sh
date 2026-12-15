@@ -99,21 +99,25 @@ assert_exit_code() {
 # Pin every resource reading to idle in this test's private copy of monitor.sh,
 # so real host load cannot hold dispatch back. For tests that need dispatch but
 # are not about the resource gate. Affects schedulers started afterwards.
-# The four sampling readings still take 1s each: some tests rely on the main
+# The sampling readings still take 1s each: some tests rely on the main
 # loop's normal pace of one dispatch every few seconds.
+# Each call leaves a "[Reading] <function>" line on stderr, so that a test can
+# tell from the scheduler's output when something was measured.
 pin_resource_readings() {
-    local monitor="$PROJECT_ROOT/bin/monitor.sh" fn delay
-    for fn in get_cpu_usage get_iowait get_diskio_usage get_bandwidth_usage \
+    local monitor="$PROJECT_ROOT/bin/monitor.sh" fn delay value
+    for fn in get_cpu_and_iowait get_cpu_usage get_iowait get_diskio_usage get_bandwidth_usage \
         get_mem_usage get_disk_usage get_proc_usage get_cpu_load_average get_swap_usage get_inode_usage; do
         if ! grep -q "^$fn() {" "$monitor"; then
             echo "[Error] pin_resource_readings: $fn not found in monitor.sh" >&2
             exit 1
         fi
         case "$fn" in
-            get_cpu_usage | get_iowait | get_diskio_usage | get_bandwidth_usage) delay="sleep 1; " ;;
+            get_cpu_and_iowait | get_cpu_usage | get_iowait | get_diskio_usage | get_bandwidth_usage) delay="sleep 1; " ;;
             *) delay="" ;;
         esac
-        echo "$fn() { ${delay}echo 0; }" >> "$monitor"
+        value=0
+        [ "$fn" = get_cpu_and_iowait ] && value="0 0"
+        echo "$fn() { echo '[Reading] $fn' >&2; ${delay}echo $value; }" >> "$monitor"
     done
 }
 
