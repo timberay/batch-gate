@@ -45,7 +45,7 @@ source "$PROJECT_ROOT/bin/monitor.sh"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 JOB_TIMEOUT_SEC="${JOB_TIMEOUT_SEC:-36000}"
 export JOB_TIMEOUT_SEC
-JOB_IDLE_TIMEOUT="${JOB_IDLE_TIMEOUT:-300}"
+JOB_IDLE_TIMEOUT="${JOB_IDLE_TIMEOUT:-0}"
 export JOB_IDLE_TIMEOUT
 
 # If LOG_DIR is relative, prepend PROJECT_ROOT
@@ -132,6 +132,63 @@ MAX_ID=999999999999999 # 15 digits, the most validate_integer accepts
 # valid_id VALUE [MIN]: a number such as a job id, PID or starttime. MIN is 1.
 valid_id() {
     validate_integer "$1" "${2:-1}" "$MAX_ID" 2>/dev/null
+}
+
+MANUAL_RUNNING_JOB="(run_id IS NULL AND process_state IS 'MANUAL_RUNNING')"
+MANUAL_UNKNOWN_JOB="(run_id IS NULL AND process_state IS 'MANUAL_UNKNOWN')"
+
+# The caller holds svc_lock_fd until it closes its copy. A dispatched child
+# inherits the descriptor, so its copy can keep the lock through a crash.
+acquire_service_lock() {
+    local LOCK_FILE="${DB_PATH}.svc.$1.lock" LOCK_EXIT
+    exec {svc_lock_fd}>>"$LOCK_FILE" || return 2
+    flock -n -x "$svc_lock_fd" && return 0
+    LOCK_EXIT=$?
+    exec {svc_lock_fd}>&-
+    return "$LOCK_EXIT"
+}
+
+# Only the manual owner records an exit status. Recovery marks the result
+# unknown after confirmed loss and leaves unreadable identities for a later check.
+recover_manual_jobs() {
+    local FILTER=${1:-1} ROWS JID JPID JSTART CURRENT_START PROBE_ERROR UPDATED
+    if ! ROWS=$("$DB_QUERY" "SELECT id, pid, pid_starttime FROM jobs
+          WHERE status='RUNNING' AND $MANUAL_RUNNING_JOB AND ($FILTER)
+          AND id BETWEEN 1 AND $MAX_ID
+          AND typeof(pid)='integer' AND typeof(pid_starttime)='integer';"); then
+        log "[Error] Failed to look up manual jobs to recover."
+        return 1
+    fi
+    while IFS='|' read -r JID JPID JSTART; do
+        if ! valid_id "$JID" || ! valid_id "$JPID" || ! valid_id "$JSTART"; then
+            continue
+        fi
+        case "$(get_process_state "$JPID")" in
+            EXITED)
+                # /proc can hide a live process. Only a confirmed absence
+                # from the signal-0 probe is enough to mark the owner lost.
+                if PROBE_ERROR=$(LC_ALL=C builtin kill -0 "$JPID" 2>&1) ||
+                   [[ "$PROBE_ERROR" != *" No such process" ]]; then
+                    continue
+                fi
+                ;;
+            ZOMBIE) ;;
+            *)
+                verify_pid_identity "$JPID" "$JSTART" && continue
+                CURRENT_START=$(get_pid_starttime "$JPID")
+                if ! valid_id "$CURRENT_START" || [ "$CURRENT_START" = "$JSTART" ]; then
+                    continue
+                fi
+                ;;
+        esac
+        if ! UPDATED=$("$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='MANUAL_UNKNOWN'
+              WHERE id=$JID AND pid=$JPID AND pid_starttime=$JSTART
+              AND status='RUNNING' AND $MANUAL_RUNNING_JOB; SELECT changes();"); then
+            log "[Error] Failed to mark manual job id=$JID as ORPHANED."
+        elif [ "$UPDATED" = "1" ]; then
+            log "[Recovery] Manual owner lost for job id=$JID (PID=$JPID). Result is unknown."
+        fi
+    done <<< "$ROWS"
 }
 
 # SQL condition: service row "s" has a usable id and a name that validate_name
@@ -242,13 +299,9 @@ run_close() {
     return 0
 }
 
-# Gate for the natural-completion close: a run may be closed COMPLETED only
-# when every active service has a row in it AND no row is still RUNNING.
-# The "every service has a row" half is checked by the main loop's
-# NEXT_SERVICE_ID query (returns empty when satisfied). This helper checks
-# the second half so the main loop does not prematurely close a run while
-# background jobs are still in flight — which previously let a fresh run
-# open on the next iteration and re-dispatch the same services.
+# The main loop's candidate query returns no row once there are no pending
+# services for this run. This helper also checks for in-flight jobs in the run
+# before permitting a natural close.
 # Args: $1 = run id. Returns 0 (closable) when in-flight count is zero, 1
 # otherwise. Treats a missing/non-numeric count as "in-flight" defensively
 # so a transient DB hiccup never causes a wrongful close.
@@ -314,7 +367,7 @@ drain_bg_jobs() {
         "$DB_QUERY" "UPDATE jobs SET status='$STATUS', process_state='EXITED',
                    end_time=datetime('now', 'localtime'),
                    duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                   message='$MSG' WHERE pid=$PID AND status='RUNNING';"
+                   message='$MSG' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
         unset "BG_PIDS[$CNAME]"
         unset "BG_PREV_STATE[$CNAME]"
         unset "BG_LAST_CPU[$CNAME]"
@@ -363,6 +416,7 @@ WHERE run_id IS NOT NULL
 -- Manual jobs follow their own day-based retention.
 DELETE FROM jobs
 WHERE run_id IS NULL
+  AND NOT (status='RUNNING' AND $MANUAL_RUNNING_JOB)
   AND start_time < datetime('now','localtime','-$MANUAL_DAYS days');
 "
 }
@@ -618,39 +672,33 @@ COMMIT;"); then
             echo "[Error] Service '$S_NAME' has an invalid id in database."
             exit 1
         fi
-        
-        log "Manually starting batch job for $S_NAME..."
+
+        acquire_service_lock "$S_NAME"
+        case $? in
+            0) trap 'exec {svc_lock_fd}>&-' EXIT ;;
+            1) log "[Error] Service already running: '$S_NAME' is locked. Refusing duplicate dispatch."; exit 1 ;;
+            *) log "[Error] Failed to acquire the per-service lock for '$S_NAME'."; exit 1 ;;
+        esac
+
+        # Capture the owner before command substitution creates another shell.
+        MANUAL_OWNER_PID=$BASHPID
+        MANUAL_OWNER_START=$(get_pid_starttime "$MANUAL_OWNER_PID")
+        if ! valid_id "$MANUAL_OWNER_PID" || ! valid_id "$MANUAL_OWNER_START" ||
+           ! verify_pid_identity "$MANUAL_OWNER_PID" "$MANUAL_OWNER_START"; then
+            log "[Error] Failed to verify the manual job owner's process identity for '$S_NAME'."
+            exit 1
+        fi
 
         # Concurrency cap applies to manual trigger too — prevents bypassing the ceiling
         # that protects against indexing-phase thundering herd.
         # 0 starts no new job.
         MANUAL_MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
 
-        # Atomic INSERT-if-under-cap AND-not-already-running: race-safe against
-        # main-loop scheduler AND against another concurrent --service trigger
-        # for the same service.
-        #
-        # The per-service NOT EXISTS guard is the critical defense against
-        # duplicate dispatch: the --service branch bypasses the main-loop's
-        # advisory flock (it exits before the lock acquisition path), and
-        # BG_PIDS is per-process so the manual invocation cannot observe
-        # the main loop's in-flight set. Without this guard, an operator
-        # running `--service svc-X` while the main loop is already running
-        # svc-X would insert a second RUNNING jobs row and spawn a second
-        # indexing task against the same target — exactly the thundering
-        # herd the concurrency cap was supposed to prevent.
-        #
-        # NOTE: --service is an ad-hoc trigger; we deliberately leave run_id
-        # unset so SQLite defaults it to NULL. This keeps manual runs out of
-        # auto-cycle dedup (the j.run_id = $CURRENT_RUN_ID predicate is
-        # automatically false for NULL) and out of run-level statistics
-        # (completed_count/failed_count are scoped to a specific run_id).
-        # If you ever need to attribute a manual trigger to a cycle, prefer
-        # adding a 'manual' run via run_open_if_none "manual" rather than
-        # tagging this row with the auto-cycle's run_id.
+        # Keep the guarded insert atomic and leave run_id unset so the job
+        # counts toward the concurrency cap and stays out of cycle statistics.
         JOB_ID=$("$DB_QUERY" "BEGIN IMMEDIATE; \
-INSERT INTO jobs (service_id, status, start_time) \
-SELECT $S_ID, 'RUNNING', datetime('now', 'localtime') \
+INSERT INTO jobs (service_id, status, start_time, pid, pid_starttime, process_state) \
+SELECT $S_ID, 'RUNNING', datetime('now', 'localtime'), $MANUAL_OWNER_PID, $MANUAL_OWNER_START, 'MANUAL_RUNNING' \
 WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MANUAL_MAX_CONCURRENT \
   AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$S_ID AND status='RUNNING') \
   AND $(next_id_ok jobs); \
@@ -679,21 +727,40 @@ COMMIT;") || JOB_ID=""
             exit 1
         fi
 
+        log "Manually starting batch job for $S_NAME..."
         run_indexing_task "$S_NAME"
         REAP_EXIT=$?
-        
-        if [ "$REAP_EXIT" -eq 124 ]; then
-            "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Max duration limit exceeded' WHERE id=$JOB_ID;"
-            log "[Warning] Batch job $S_NAME timed out after ${JOB_TIMEOUT_SEC}s."
-        elif [ "$REAP_EXIT" -eq 0 ]; then
-            "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER) WHERE id=$JOB_ID;"
-            log "Batch job $S_NAME completed successfully."
+
+        case "$REAP_EXIT" in
+            0)
+                MANUAL_STATUS=COMPLETED
+                MANUAL_MESSAGE=NULL
+                RESULT_LOG="Batch job $S_NAME completed successfully."
+                ;;
+            124)
+                MANUAL_STATUS=TIMEOUT
+                MANUAL_MESSAGE="'Max duration limit exceeded'"
+                RESULT_LOG="[Warning] Batch job $S_NAME timed out after ${JOB_TIMEOUT_SEC}s."
+                ;;
+            *)
+                MANUAL_STATUS=FAILED
+                MANUAL_MESSAGE="'Exit code $REAP_EXIT'"
+                RESULT_LOG="Batch job $S_NAME failed with exit code $REAP_EXIT."
+                ;;
+        esac
+
+        if UPDATED=$("$DB_QUERY" "UPDATE jobs SET status='$MANUAL_STATUS', process_state='EXITED',
+              end_time=datetime('now', 'localtime'),
+              duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
+              message=$MANUAL_MESSAGE WHERE id=$JOB_ID AND status='RUNNING'
+              AND pid=$MANUAL_OWNER_PID AND pid_starttime=$MANUAL_OWNER_START AND $MANUAL_RUNNING_JOB;
+              SELECT changes();") && [ "$UPDATED" = "1" ]; then
+            log "$RESULT_LOG"
         else
-            "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Exit code $REAP_EXIT' WHERE id=$JOB_ID;"
-            log "Batch job $S_NAME failed with exit code $REAP_EXIT."
+            log "[Error] Failed to record result for manual job id=$JOB_ID ($S_NAME, exit code $REAP_EXIT)."
         fi
-        
-        exit $REAP_EXIT
+
+        exit "$REAP_EXIT"
     fi
 
     acquire_scheduler_lock "Start"
@@ -744,7 +811,7 @@ COMMIT;") || JOB_ID=""
 
             # Update DB only when state changes
             if [ "$STATE" != "$PREV" ]; then
-                "$DB_QUERY" "UPDATE jobs SET process_state='$STATE' WHERE pid=$PID AND status='RUNNING';"
+                "$DB_QUERY" "UPDATE jobs SET process_state='$STATE' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                 BG_PREV_STATE["$CNAME"]="$STATE"
             fi
 
@@ -754,11 +821,11 @@ COMMIT;") || JOB_ID=""
                     local REAP_EXIT=$?
                     log "Process finished: $CNAME (PID=$PID, exit=$REAP_EXIT)"
                     if [ "$REAP_EXIT" -eq 124 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Max duration limit exceeded' WHERE pid=$PID AND status='RUNNING';"
+                        "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Max duration limit exceeded' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     elif [ "$REAP_EXIT" -eq 0 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER) WHERE pid=$PID AND status='RUNNING';"
+                        "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER) WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     else
-                        "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Exit code $REAP_EXIT' WHERE pid=$PID AND status='RUNNING';"
+                        "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Exit code $REAP_EXIT' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     fi
                     unset "BG_PIDS[$CNAME]"
                     unset "BG_PREV_STATE[$CNAME]"
@@ -773,17 +840,17 @@ COMMIT;") || JOB_ID=""
                         "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED',
                                    end_time=datetime('now', 'localtime'),
                                    duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                                   message='Zombie reaped - timeout' WHERE pid=$PID AND status='RUNNING';"
+                                   message='Zombie reaped - timeout' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     elif [ "$REAP_EXIT" -eq 0 ]; then
                         "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED',
                                    end_time=datetime('now', 'localtime'),
                                    duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER)
-                                   WHERE pid=$PID AND status='RUNNING';"
+                                   WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     else
                         "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED',
                                    end_time=datetime('now', 'localtime'),
                                    duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                                   message='Zombie reaped - exit $REAP_EXIT' WHERE pid=$PID AND status='RUNNING';"
+                                   message='Zombie reaped - exit $REAP_EXIT' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     fi
                     unset "BG_PIDS[$CNAME]"
                     unset "BG_PREV_STATE[$CNAME]"
@@ -795,7 +862,7 @@ COMMIT;") || JOB_ID=""
                     kill -CONT "$PID" 2>/dev/null
                     kill_process_tree "$PID"
                     wait "$PID" 2>/dev/null
-                    "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Process was stopped (SIGSTOP), terminated' WHERE pid=$PID AND status='RUNNING';"
+                    "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Process was stopped (SIGSTOP), terminated' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                     unset "BG_PIDS[$CNAME]"
                     unset "BG_PREV_STATE[$CNAME]"
                     unset "BG_LAST_CPU[$CNAME]"
@@ -831,7 +898,7 @@ COMMIT;") || JOB_ID=""
                                     log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating..."
                                     kill_process_tree "$PID"
                                     wait "$PID" 2>/dev/null
-                                    "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Idle timeout after ${ELAPSED}s' WHERE pid=$PID AND status='RUNNING';"
+                                    "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Idle timeout after ${ELAPSED}s' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
                                     unset "BG_PIDS[$CNAME]"
                                     unset "BG_PREV_STATE[$CNAME]"
                                     unset "BG_LAST_CPU[$CNAME]"
@@ -874,7 +941,7 @@ COMMIT;") || JOB_ID=""
     # and will be marked ORPHANED below; surface a single explicit log line
     # so the operator knows the cause is a one-shot upgrade artifact, not a
     # routine recovery failure.
-    LEGACY_COUNT=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE status='RUNNING' AND pid IS NOT NULL AND pid_starttime IS NULL;")
+    LEGACY_COUNT=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE status='RUNNING' AND pid IS NOT NULL AND pid_starttime IS NULL AND NOT $MANUAL_RUNNING_JOB;")
     if [ -n "$LEGACY_COUNT" ] && [ "$LEGACY_COUNT" -gt 0 ]; then
         log "[Migration] Found $LEGACY_COUNT legacy RUNNING job(s) without recorded starttime. They will be marked ORPHANED (no kill issued). If their underlying processes are still running, terminate them manually or wait for stale auto-expire."
     fi
@@ -885,7 +952,8 @@ COMMIT;") || JOB_ID=""
     # false matches against unrelated user processes that happen to inherit
     # a recycled PID, and a successful match would lead us to SIGKILL them.
     log "Attempting to recover previously RUNNING jobs..."
-    RECOVER_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE j.status='RUNNING' AND j.pid IS NOT NULL;") ||
+    recover_manual_jobs
+    RECOVER_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE j.status='RUNNING' AND j.pid IS NOT NULL AND NOT $MANUAL_RUNNING_JOB;") ||
         log "[Error] Failed to look up jobs to recover."
     RECOVERED_PIDS=()
     if [ -n "$RECOVER_JOBS" ]; then
@@ -912,11 +980,13 @@ COMMIT;") || JOB_ID=""
         PID_LIST=$(IFS=','; echo "${RECOVERED_PIDS[*]}")
         "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN'
                    WHERE status='RUNNING'
+                   AND NOT $MANUAL_RUNNING_JOB
                    AND (process_state IS NULL OR process_state NOT IN ('COMPLETED', 'FAILED'))
                    AND (pid IS NULL OR pid NOT IN ($PID_LIST));"
     else
         "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN'
                    WHERE status='RUNNING'
+                   AND NOT $MANUAL_RUNNING_JOB
                    AND (process_state IS NULL OR process_state NOT IN ('COMPLETED', 'FAILED'));"
     fi
 
@@ -934,8 +1004,13 @@ COMMIT;") || JOB_ID=""
         CUR_DATE=$(date +%Y%m%d)
         if [ "$LAST_LOG_CLEANUP" != "$CUR_DATE" ]; then
             LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-30}
-            find "$LOG_DIR" -name "*.log" -mtime +"$LOG_RETENTION_DAYS" -delete 2>/dev/null
-            log "Cleaned up logs older than ${LOG_RETENTION_DAYS} days."
+            if LOG_CLEANUP_ERROR=$(LC_ALL=C find -P "$LOG_DIR" -maxdepth 1 -type f \
+                -name 'scheduler_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log' \
+                -mtime +"$LOG_RETENTION_DAYS" -delete 2>&1); then
+                log "Cleaned up logs older than ${LOG_RETENTION_DAYS} days."
+            else
+                log "[Error] Failed to clean up scheduler logs in '$LOG_DIR': ${LOG_CLEANUP_ERROR:-find returned an error}"
+            fi
             # Cycle history retention — runs older than the policy are pruned,
             # along with their jobs. Manual jobs follow a separate day-based rule.
             runs_retention_cleanup
@@ -951,13 +1026,15 @@ COMMIT;") || JOB_ID=""
         # 0. Auto-expire stale RUNNING jobs (no activity for 2x timeout duration)
         STALE_LIMIT=$((${JOB_TIMEOUT_SEC:-36000} * 2))
         IS_STALE="status IN ('RUNNING', 'ORPHANED') AND start_time < datetime('now', 'localtime', '-${STALE_LIMIT} seconds')"
+        recover_manual_jobs "$IS_STALE"
+        IS_AUTO_STALE="$IS_STALE AND NOT $MANUAL_RUNNING_JOB AND NOT $MANUAL_UNKNOWN_JOB"
         # Rows whose id the shell does not accept are expired inside the
         # database, without a signal. Only their number is returned.
-        EXPIRED=$("$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id NOT BETWEEN 1 AND $MAX_ID AND $IS_STALE; SELECT changes();")
+        EXPIRED=$("$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id NOT BETWEEN 1 AND $MAX_ID AND $IS_AUTO_STALE; SELECT changes();")
         if valid_id "$EXPIRED"; then
             log "[Error] Expired $EXPIRED stale job(s) with an invalid id, without kill."
         fi
-        STALE_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE $IS_STALE;") ||
+        STALE_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE $IS_AUTO_STALE;") ||
             log "[Error] Failed to look up stale jobs."
         if [ -n "$STALE_JOBS" ]; then
             while IFS='|' read -r JID JPID JSTART JCNAME; do
@@ -1086,38 +1163,42 @@ FROM services s WHERE s.is_active=1;")
                 continue
             fi
 
-            # 3. Get Next Job. Two exclusions:
-            #    (a) per-run single-pass: skip services already attempted in
-            #        THIS run, so a service that failed in this run is not
-            #        instantly re-picked within the same run (retry happens via
-            #        the next run, paced by CHECK_INTERVAL);
-            #    (b) per-session success: skip services that already COMPLETED
-            #        since the window opened, so a successful service runs once
-            #        per session while a FAILED one stays eligible for retry.
-            #    The name comes from the same query, so that it is the one
-            #    that was checked.
-            QUERY="SELECT s.id, s.container_name FROM services s
-                   LEFT JOIN (
-                       SELECT service_id, AVG(duration) as avg_duration
-                       FROM jobs
-                       WHERE status='COMPLETED'
-                       GROUP BY service_id
-                   ) j_stats ON s.id = j_stats.service_id
-                   WHERE s.is_active=1
-                   AND $VALID_SERVICE
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs j
-                       WHERE j.service_id = s.id
-                       AND j.run_id = $CURRENT_RUN_ID
+            # 3. Select a pending service that can start. Return WAITING if all
+            # pending services have running jobs, so the run stays open.
+            QUERY="WITH pending AS (
+                       SELECT s.id, s.container_name, s.priority FROM services s
+                       WHERE s.is_active=1
+                       AND $VALID_SERVICE
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE j.service_id = s.id AND j.run_id = $CURRENT_RUN_ID
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE j.service_id = s.id
+                           AND j.status='COMPLETED'
+                           AND j.start_time >= '$WINDOW_START'
+                       )
+                   ), next_service AS (
+                       SELECT s.id, s.container_name FROM pending s
+                       LEFT JOIN (
+                           SELECT service_id, AVG(duration) AS avg_duration
+                           FROM jobs
+                           WHERE status='COMPLETED'
+                           GROUP BY service_id
+                       ) j_stats ON s.id = j_stats.service_id
+                       WHERE NOT EXISTS (
+                           SELECT 1 FROM jobs j
+                           WHERE j.service_id = s.id AND j.status='RUNNING'
+                       )
+                       ORDER BY s.priority DESC, COALESCE(j_stats.avg_duration, -1) DESC, s.container_name ASC
+                       LIMIT 1
                    )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs j
-                       WHERE j.service_id = s.id
-                       AND j.status='COMPLETED'
-                       AND j.start_time >= '$WINDOW_START'
-                   )
-                   ORDER BY s.priority DESC, COALESCE(j_stats.avg_duration, -1) DESC, s.container_name ASC
-                   LIMIT 1;"
+                   SELECT id, container_name FROM next_service
+                   UNION ALL
+                   SELECT 'WAITING', ''
+                   WHERE EXISTS (SELECT 1 FROM pending)
+                   AND NOT EXISTS (SELECT 1 FROM next_service);"
             NEXT_SERVICE=$("$DB_QUERY" "$QUERY")
             if [ $? -ne 0 ]; then
                 log "[Error] Database query failed while fetching next service. Retrying in 30s..."
@@ -1126,7 +1207,9 @@ FROM services s WHERE s.is_active=1;")
             fi
             
             IFS='|' read -r NEXT_SERVICE_ID CONTAINER_NAME <<< "$NEXT_SERVICE"
-            if [ -z "$NEXT_SERVICE" ]; then
+            if [ "$NEXT_SERVICE_ID" = "WAITING" ]; then
+                log "Run #$CURRENT_RUN_ID waiting: all pending services have running jobs."
+            elif [ -z "$NEXT_SERVICE" ]; then
                 # Nothing left to dispatch in this run: every active service
                 # either already has a row in this run or has already succeeded
                 # this session. Close the run COMPLETED only once nothing is
@@ -1205,47 +1288,24 @@ FROM services s WHERE s.is_active=1;")
                         log "[Reap] BG_PID for $CONTAINER_NAME (PID=${BG_PIDS[$CONTAINER_NAME]}) is dead but unreaped; reaping before re-dispatch."
                         reap_bg_processes
                     else
-                        # Per-service crash-safe flock. The lock is acquired
-                        # here and the FD is INHERITED by the spawned
-                        # subshell at fork time; the scheduler closes its
-                        # own FD after spawn so the lock survives only as
-                        # long as the subshell. If THIS scheduler later
-                        # crashes between INSERT and the pid UPDATE, the
-                        # orphaned subshell (reparented to init) keeps the
-                        # FD open and the lock held until it exits on its
-                        # own. A new scheduler's dispatch for the same
-                        # service finds the lock taken and skips here,
-                        # so two indexing tasks against the same target
-                        # cannot run concurrently — closing the "INSERT
-                        # commits but pid UPDATE never lands" race window
-                        # that the per-service NOT EXISTS DB guard alone
-                        # cannot cover (the orphan row gets swept to
-                        # ORPHANED by recovery, so the NOT EXISTS check
-                        # would pass on the next cycle).
-                        SVC_LOCK_FILE="${DB_PATH}.svc.${CONTAINER_NAME}.lock"
-                        exec {svc_lock_fd}>>"$SVC_LOCK_FILE"
-                        if ! flock -n -x "$svc_lock_fd" 2>/dev/null; then
+                        acquire_service_lock "$CONTAINER_NAME"
+                        LOCK_EXIT=$?
+                        if [ "$LOCK_EXIT" -eq 1 ]; then
                             log "Process check skip: external svc-lock held for $CONTAINER_NAME (orphan subshell from prior crash?). Skipping..."
-                            exec {svc_lock_fd}>&-
+                        elif [ "$LOCK_EXIT" -ne 0 ]; then
+                            log "[Error] Failed to acquire the per-service lock for '$CONTAINER_NAME'."
                         elif ! JOB_EXECUTABLE_ERROR=$(validate_job_executable 2>&1); then
                             log "Automatic dispatch deferred for '$CONTAINER_NAME' (JOB_EXECUTABLE). $JOB_EXECUTABLE_ERROR"
                             exec {svc_lock_fd}>&-
                         else
-                            # 7. Execute Job — atomic INSERT-if-under-cap guards race with manual trigger (bin/scheduler.sh:180).
-                            # The NOT EXISTS clause mirrors the per-service guard
-                            # in the --service path: within a single run, the
-                            # NEXT_SERVICE_ID query already excludes services
-                            # that have any row in this run, so this guard is
-                            # belt-and-braces for recovery edge cases where
-                            # BG_PIDS lost track of a service whose old RUNNING
-                            # row was not yet finalised (or for a future caller
-                            # that triggers main-loop dispatch outside the
-                            # NEXT_SERVICE_ID dedup path).
+                            # 7. Recheck admission under the lock. A manual run
+                            # can succeed between candidate selection and now.
                             JOB_ID=$("$DB_QUERY" "BEGIN IMMEDIATE; \
 INSERT INTO jobs (service_id, run_id, status, start_time) \
 SELECT $NEXT_SERVICE_ID, $CURRENT_RUN_ID, 'RUNNING', datetime('now', 'localtime') \
 WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MAX_CONCURRENT \
   AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='RUNNING') \
+  AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='COMPLETED' AND start_time >= '$WINDOW_START') \
   AND $(next_id_ok jobs); \
 SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
 COMMIT;") || JOB_ID=""
@@ -1258,7 +1318,7 @@ COMMIT;") || JOB_ID=""
                                 log "[Error] Failed to create job record in database for $CONTAINER_NAME. Skipping..."
                                 exec {svc_lock_fd}>&-
                             elif [ "$JOB_ID" = "0" ]; then
-                                log "Concurrency cap race: slot filled by concurrent path. '$CONTAINER_NAME' is waiting..."
+                                log "Automatic dispatch skipped for '$CONTAINER_NAME': eligibility changed before insertion."
                                 exec {svc_lock_fd}>&-
                             else
                                 # Wrap the spawn in a subshell that ignores SIGTERM/SIGINT.

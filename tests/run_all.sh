@@ -18,6 +18,7 @@ TESTS=(
     db_query_fixes
     db_stress
     dedup_by_run
+    default_idle_timeout
     dispatch_speed
     error_skip
     exec_redirect
@@ -34,6 +35,8 @@ TESTS=(
     kill_grace
     kill_validation
     local_keyword_fix
+    log_retention
+    manual_run_recovery
     manual_run_id
     migrate_constraint
     monitor
@@ -51,6 +54,7 @@ TESTS=(
     run_aborted_on_shutdown
     run_lifecycle
     run_recovery
+    running_service_candidates
     runs_schema
     scheduler_logic
     sequence_mode

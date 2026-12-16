@@ -30,10 +30,9 @@
 #         init). DB still RUNNING and /proc/PID is alive with matching
 #         starttime. Recovery should restore tracking via BG_PIDS, the
 #         prior run should be marked ABORTED, a NEW run should open, and
-#         while the recovered job is still RUNNING the BG_PIDS check at
-#         scheduler.sh:868 must prevent re-dispatching the SAME service
-#         into the new run. Once the recovered job finishes, the service
-#         becomes eligible again in the new run.
+#         the new run should wait while its only pending service still
+#         has the recovered RUNNING job. Once the recovered job finishes,
+#         the service becomes eligible again in the new run.
 
 set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
@@ -283,9 +282,8 @@ SVC_ID_B=$($DB_QUERY "SELECT id FROM services WHERE container_name='svc-a4b';")
 # the test process group so a stray pkill -P $$ won't accidentally take
 # it out before we measure recovery behavior.
 #
-# Lifetime 40s: long enough that several reap+dispatch cycles observe the
-# survivor as still-alive (we need to see "Process check skip" logged at
-# least twice), short enough that the test wraps in well under a minute.
+# Lifetime 40s: long enough for the new run to log that it is waiting
+# while the survivor is alive, then re-dispatch the service after exit.
 SURVIVOR_LIFETIME=40
 setsid bash -c "trap '' SIGTERM SIGINT; exec sleep $SURVIVOR_LIFETIME" </dev/null >/dev/null 2>&1 &
 SURVIVOR_PID=$!
@@ -359,44 +357,31 @@ else
     fail "A4b/C4: no new RUNNING run opened after restart"
 fi
 
-# While the recovered job is STILL alive, the scheduler's line-868 check
-# (`kill -0 "${BG_PIDS[$CNAME]}"`) must prevent re-dispatch of the same
-# service into the new run. We assert this in two complementary ways:
-#   1. The log line "Process check skip: svc-a4b is already being indexed"
-#      is emitted at least once.
-#   2. There is NO new jobs row for svc-a4b in NEW_RUN_ID_B while the
-#      old job is still RUNNING. (Old row continues to belong to
-#      PRIOR_RUN_ID_B.)
-#
-# Poll until the dispatch loop has actually had a chance to run at least
-# one tick with the survivor still alive. Each tick is ~5s on this host
-# because vmstat/iostat each take a ~1s sample interval. We poll up to
-# 20s for at least one skip line to appear.
-SKIP_DEADLINE=$((SECONDS + 20))
-SKIP_LOGGED=0
-while [ $SECONDS -lt $SKIP_DEADLINE ]; do
-    SKIP_LOGGED=$(grep -c "Process check skip: svc-a4b is already being indexed" "$TMP_LOG" 2>/dev/null)
-    # grep -c emits the count on stdout (always); exit code is 0/1 but we
-    # only care about the number. Coerce empty to 0 in case the file is
-    # missing for any reason.
-    [ -z "$SKIP_LOGGED" ] && SKIP_LOGGED=0
-    [ "$SKIP_LOGGED" -ge 1 ] && break
+# The recovered RUNNING job blocks the only pending service from dispatch.
+# Give the new run up to 20s to log that it is waiting.
+WAIT_LOG="Run #$NEW_RUN_ID_B waiting: all pending services have running jobs."
+WAIT_DEADLINE=$((SECONDS + 20))
+WAIT_LOGGED=0
+while [ $SECONDS -lt $WAIT_DEADLINE ]; do
+    if grep -Fq -- "$WAIT_LOG" "$TMP_LOG" 2>/dev/null; then
+        WAIT_LOGGED=1
+        break
+    fi
     sleep 1
 done
-if [ "${SKIP_LOGGED:-0}" -ge 1 ]; then
-    pass "A4b/C4: dispatch loop skipped svc-a4b while recovered job alive ($SKIP_LOGGED log line(s))"
+if [ "$WAIT_LOGGED" = "1" ]; then
+    pass "A4b/C4: new run logged '$WAIT_LOG'"
 else
-    fail "A4b/C4: expected 'Process check skip' for svc-a4b at least once within 20s, got $SKIP_LOGGED"
+    fail "A4b/C4: expected '$WAIT_LOG' within 20s"
 fi
 
 NEW_ROWS_WHILE_ALIVE=0
 if [ -n "$NEW_RUN_ID_B" ]; then
     NEW_ROWS_WHILE_ALIVE=$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE run_id=$NEW_RUN_ID_B AND service_id=$SVC_ID_B;")
 fi
-# C4 expected behaviour: dedup query is per-run, so the service IS
-# eligible in the new run, BUT the BG_PIDS check prevents a NEW jobs
-# row from being inserted. Therefore COUNT=0 here (provided the survivor
-# is still alive — verify_pid_identity below).
+# The recovered job belongs to the prior run and blocks svc-a4b from
+# candidate selection. The new run should have no row for svc-a4b while
+# the recovered process is still alive.
 SURVIVOR_STILL_ALIVE=0
 if kill -0 "$SURVIVOR_PID" 2>/dev/null && verify_pid_identity "$SURVIVOR_PID" "$SURVIVOR_START"; then
     SURVIVOR_STILL_ALIVE=1

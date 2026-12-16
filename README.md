@@ -12,21 +12,21 @@ This is a Bash-based helper that organizes batch jobs for more than 70 service b
   - **Internet (Network)**: It detects the speed and checks how much is being used across all physical interfaces.
   - **Disk & Inodes**: It checks if the disks are busy or running out of indexing space (Disk Usage, Disk I/O, and Inode Usage) for all local partitions automatically.
 - **Dynamic Process Tracking**: It tracks the live status of each batch job, recovers lost processes after restarts, and safely times out jobs that exceed their absolute duration limit.
-- **Idle Detection**: It samples CPU time across the entire process tree (parent + all child processes) to detect truly idle jobs. If a job's CPU time stops changing for `JOB_IDLE_TIMEOUT` seconds, it is terminated. This prevents false idle detection when a parent process spawns child processes (e.g. Docker exec, CLI tools) and appears idle while children are still working.
+- **Idle Detection**: The default `JOB_IDLE_TIMEOUT=0` lets scheduled jobs wait without CPU activity, such as during a download or while waiting for a container response. Set a positive value to stop a scheduled job after that many seconds of unchanged CPU time across its process tree. The absolute `JOB_TIMEOUT_SEC` limit still applies.
 - **Process Usage**: It counts how many other programs are running or waiting.
 - **Notebook Management (SQLite3)**: It keeps the list of boxes, rules, and history in a small notebook file.
 - **Cycle-Based History (Runs)**: Each scheduling cycle is recorded as one row in the `runs` table, replacing the previous timestamp-based "last 23 hours" model. A run opens on entry to the working window and closes when:
-  - all active services have a job row in that run AND every job has reached a terminal status (`COMPLETED`),
-  - the working window ends with services still pending (`PARTIAL`) — any in-flight background processes are terminated via `drain_bg_jobs` and their job rows transition to `ORPHANED` with message `'Window closed'`, so no stale `RUNNING` rows linger past the window,
+  - every active service has either been attempted in that run or already succeeded in the current working window, and every job in the run has reached a terminal status (`COMPLETED`),
+  - the working window ends with services still pending (`PARTIAL`) — the scheduler terminates the cycle's in-flight background jobs and marks them `ORPHANED` with message `'Window closed'`,
   - the scheduler shuts down or recovers from a crash (`ABORTED`).
   Manual `--service <container>` jobs run outside any cycle (their `run_id` is `NULL`) and are retained per a separate day-based rule. Retention keeps `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)`.
 - **Run-Once-Per-Service-Per-Session**: Each active service is indexed at most **once per working-window session**. The scheduler keys this decision off job history: a service that already reached `COMPLETED` since the window opened is excluded from further dispatch until the **next** window (e.g. the next night), so a finished service is never re-run the same day. A service that `FAILED` (or never finished) stays eligible and is **retried** in a follow-on run while the window is still open. When every active service has succeeded for the session, the loop goes idle until the next window instead of opening a fresh run. The session boundary is the most recent `START_TIME`; for a cross-midnight window (e.g. `18:00`→`06:00`) the post-midnight hours belong to the same session that opened the evening before. Because the gate reads from the DB rather than in-memory state, it survives a scheduler restart mid-window. A successful manual `--service` run inside the window also counts, so the auto loop does not redundantly re-index a service an operator already handled that night.
 - **Background Work**: It can start batch jobs in the background so it can do more than one thing at a time.
 - **Sequential Execution (--sequence)**: If you prefer to run only one task at a time, use the `--sequence` flag to wait for the current job to finish before starting the next one.
 - **Concurrency Cap (MAX_CONCURRENT_JOBS)**: It limits the number of jobs that can run at the same time (default 3). This stops the server from being overloaded when several jobs finish the light "download" stage together and suddenly all start the heavy "indexing" stage. Applies to both the scheduled loop and `--service` manual triggers, and is race-safe across both paths. `0` starts no new job on either path, while jobs that are already running are still tracked and finished.
-- **Duplicate-Dispatch Protection**: Both admission paths additionally refuse a new dispatch when the target service already has a `RUNNING` job row, even when the cap has slack. So `--service X` while the main loop is already indexing X fails cleanly with a `Service already running` diagnostic (exit 1) instead of spawning a second concurrent indexer against the same target. The same per-service guard is wired into the main-loop INSERT as belt-and-braces for recovery edge cases.
-- **Crash-Safe Per-Service Lock**: On top of the DB-level guard, the dispatched subshell holds an exclusive `flock` on `${DB_PATH}.svc.<container>.lock` via an inherited file descriptor. Because file locks live on the open-file-description and not on the parent process, an indexing subshell that outlives its parent scheduler (e.g. after a hard crash between INSERT and pid UPDATE) keeps the lock alive while it runs. A fresh scheduler that tries to re-dispatch the same service finds the lock taken, logs `Process check skip: external svc-lock held for <container>...`, and waits — so two indexing processes against the same target cannot run concurrently even when the DB row has already been swept to `ORPHANED` by recovery.
-- **Crash-Safe Recovery (PID + starttime identity)**: Every spawned job records both its PID and the process's `/proc/<pid>/stat` starttime. After a crash or restart, the scheduler verifies the recorded tuple still matches before resuming tracking. If the OS recycled the PID for an unrelated process, the row is marked ORPHANED without sending any signal. Plain PIDs are never trusted for kill or cleanup decisions.
+- **Duplicate-Dispatch Protection**: The scheduler skips services with a `RUNNING` job when selecting the next service. If every pending service is already running, the cycle stays open for the next scheduler check. Both scheduled and manual starts also check for a `RUNNING` job when inserting the job row. A duplicate `--service` request exits with code `1` and prints `Service already running`.
+- **Crash-Safe Per-Service Lock**: Scheduled and manual starts take the same exclusive `flock` on `${DB_PATH}.svc.<container>.lock`. A running job inherits the lock, so it can keep blocking another start if it outlives the process that launched it. The scheduler skips a service when it finds that lock held.
+- **Crash-Safe Recovery (PID + starttime identity)**: Each job records a process PID and its `/proc/<pid>/stat` starttime. After a restart, the scheduler verifies the recorded identity before resuming tracking of scheduled jobs. A live manual command keeps responsibility for recording its own result across scheduler restarts.
 - **Single-Instance Lock**: The scheduler holds an `flock` on a lock file at startup. A second scheduler launched against the same DB exits immediately, preventing two main loops from racing on job admission.
 - **Graceful Termination (KILL_GRACE_SEC)**: When killing a job tree, SIGTERM goes to the whole process group, then `KILL_GRACE_SEC` seconds (default 10) elapse before SIGKILL. The grace period gives SIGTERM-respecting workloads time to flush state. Identity is re-verified immediately before each signal pass so PID reuse during the wait window cannot redirect the SIGKILL to an unrelated process.
 - **Signal-Isolated Job Spawning**: Spawned job subshells trap-ignore SIGTERM/SIGINT. This way, when the scheduler receives a shutdown signal, `cleanup_and_exit` walks the recorded `BG_PIDS` deterministically rather than losing track because the broadcast already terminated children out of order.
@@ -195,6 +195,14 @@ If you want to start one box right away, no matter what time it is:
 ./bin/scheduler.sh --service box-1
 ```
 
+The command waits for the job and returns its exit code. If the service is already
+running, the command exits with code `1` and prints `Service already running`.
+Stopping or restarting the scheduler process, or closing the scheduled working
+window, leaves the manual command running. If the manual command itself exits
+before recording a result, recovery records `ORPHANED` / `MANUAL_UNKNOWN`
+once it confirms the owner is gone. A surviving job still holds the service lock
+until it releases its inherited file descriptor.
+
 ### Check the Status (--status)
 See a summary of what the helper is doing, including the real-time process state (like RUNNING, SLEEPING, or DISK_WAIT). The header shows the current/most-recent run with per-status counts (`C/F/T/O` = Completed / Failed / Timeout / Orphaned):
 ```bash
@@ -282,8 +290,8 @@ with code 1 before it writes anything:
 | `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
 | `JOB_EXECUTABLE` | Path to the executable that receives the service name | Unset (required for scheduled and manual runs) |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
-| `JOB_IDLE_TIMEOUT` | How long a job can be idle before timeout (seconds, 0=disabled) | `300` (`.env.example` sets `3600`) |
-| `LOG_RETENTION_DAYS` | How many days to keep old log files | `30` |
+| `JOB_IDLE_TIMEOUT` | Seconds of unchanged CPU time before stopping a scheduled job (0 = disabled) | `0` |
+| `LOG_RETENTION_DAYS` | Retention by modification time for regular `scheduler_YYYYMMDD.log` files directly in `LOG_DIR` | `30` |
 | `RUN_RETENTION_MIN` | Minimum number of finished runs to keep | `90` |
 | `RUN_RETENTION_DAYS` | Minimum days of run history to keep. Effective retention is `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)` | `90` |
 | `MANUAL_JOB_RETENTION_DAYS` | How long manual `--service` jobs (no `run_id`) are kept | `30` |
@@ -294,6 +302,8 @@ with code 1 before it writes anything:
 | `NET_INTERFACE` | Which internet pipe to watch | auto-detected (All) |
 | `MAX_BANDWIDTH` | Max speed of the internet (bytes per second, 0 = auto-detect) | auto-detected |
 | `DISK_DEVICE` | Which disk to watch | auto-detected (All) |
+
+If your existing `.env` has a positive `JOB_IDLE_TIMEOUT` such as `3600` from an older `.env.example`, that value still applies, so to disable idle termination, set `JOB_IDLE_TIMEOUT=0` in `.env` and restart the scheduler.
 
 ```bash
 # Example: Change the limit to 80%
@@ -335,12 +345,14 @@ You can also run a single game:
 ./tests/test_concurrency_cap.sh                  # Check that MAX_CONCURRENT_JOBS caps running jobs in both loop and --service paths
 ./tests/test_cap_slot_release.sh                 # Check cap slot-release granularity (freed slot allows exactly one new dispatch, not zero, not two), cap 0, the default cap, and refusal of invalid caps
 ./tests/test_idle_timeout.sh                     # Check if idle jobs (no CPU activity) are detected and stopped
+./tests/test_default_idle_timeout.sh             # Check that a quiet job completes with the default idle policy
 ./tests/test_sigterm_cleanup.sh                  # Check if the helper cleans up on shutdown signal
 ./tests/test_error_skip.sh                       # Check FAILED/TIMEOUT jobs are excluded from next-job retry pool within the current run
 ./tests/test_dedup_by_run.sh                     # Check auto-cycle dedup is scoped to run_id, replacing the 23h rolling window
 ./tests/test_failed_then_retry_next_cycle.sh     # Check a FAILED service is retried in a follow-on run while a service that already COMPLETED this session is NOT re-dispatched
 ./tests/test_no_rerun_same_session.sh            # Check a service that COMPLETED is not re-run within the same window session (waits for next window); cross-midnight window-start boundary unit coverage
 ./tests/test_premature_run_close.sh              # Check natural-completion close defers while jobs are still RUNNING (no premature COMPLETED)
+./tests/test_running_service_candidates.sh       # Check a running service leaves slots for other services and the cycle stays open while blocked
 ./tests/test_service_added_mid_cycle.sh          # Check a service inserted mid-cycle joins the current run; once COMPLETED it is not re-run the same session
 ./tests/test_service_deactivated_mid_cycle.sh    # Check is_active=0 mid-cycle does not abort in-flight jobs and is never re-dispatched into a later cycle
 
@@ -353,6 +365,7 @@ You can also run a single game:
 ./tests/test_init_semantics.sh          # Check --init aborts the current run only (non-destructive)
 ./tests/test_status_runs.sh             # Check --status reports the latest run summary and counters
 ./tests/test_retention.sh               # Check retention keeps MAX(RUN_RETENTION_MIN, RUN_RETENTION_DAYS)
+./tests/test_log_retention.sh           # Check scheduler log cleanup scope and failure reporting
 ./tests/test_smoke_e2e.sh               # Drive the real bin/scheduler.sh end-to-end (--status / --service / main-loop COMPLETED + PARTIAL on window exit)
 ./tests/test_full_daily_cycle.sh        # Check full daily-cycle happy path end-to-end (18-assertion contract)
 ./tests/test_window_end_drain.sh        # Check drain_bg_jobs helper terminates tracked jobs and stamps DB
@@ -385,6 +398,7 @@ You can also run a single game:
 ./tests/test_signal_isolation.sh           # Check spawned jobs ignore broadcast SIGTERM so cleanup_and_exit can walk BG_PIDS
 ./tests/test_sigterm_mid_window.sh         # Check SIGTERM and SIGINT mid-window both drain BG_PIDS and close run ABORTED
 ./tests/test_sigkill_restart_recovery.sh   # Check recovery after SIGKILL — dead PID → ORPHANED; live reparented child → recovered + reap-before-redispatch (A4 race fix)
+./tests/test_manual_run_recovery.sh        # Check manual results and per-service locking across scheduler restarts
 ./tests/test_pid_identity.sh               # Check (PID, starttime) identity helpers used to defend against PID reuse
 ./tests/test_pid_reuse_defense.sh          # Check recovery and stale-expire skip kills when starttime mismatches
 ./tests/test_pid_reuse_cross_restart.sh    # Check recovery + stale-expire never kill an innocent process at a recycled PID
