@@ -118,7 +118,29 @@ with their ids at every check. Fix the name by id:
 ./bin/db_query.sh "UPDATE services SET container_name='box-3' WHERE id=3;"
 ```
 
-### 5. Start the Helper!
+### 5. Set the Command to Run
+The helper only has a placeholder command. If you do not change it, every job just
+sleeps for 2 seconds and is recorded as COMPLETED. One command is shared by all the
+boxes you added, and the name of the box comes in as `$CONTAINER_NAME`.
+
+In `bin/scheduler.sh`, find the function `run_indexing_task`. On the line marked
+`REPLACEME`, change only `bash -c "sleep 2"`. Keep `timeout ...` (the time limit) and
+`< /dev/null 2>&1` (blocks input) as they are. The line then looks like this:
+```bash
+timeout --kill-after=10s "$MAX_DURATION" docker exec "$CONTAINER_NAME" /usr/local/bin/indexer < /dev/null 2>&1
+```
+The command must exit with code 0 when it works. Code 0 is recorded as COMPLETED. Any
+other code is recorded as FAILED (or TIMEOUT if it runs past the time limit), and the
+box is tried again in the same time window.
+
+Before you start, test it with one box:
+```bash
+./bin/scheduler.sh --service box-1
+```
+When you get a new version, `bin/scheduler.sh` is replaced too, so check that your
+command is still there.
+
+### 6. Start the Helper!
 ```bash
 chmod +x bin/*.sh
 ./bin/scheduler.sh
