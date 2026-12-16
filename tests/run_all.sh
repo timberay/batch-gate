@@ -30,6 +30,7 @@ TESTS=(
     init_with_in_flight
     input_validation
     instance_lock
+    job_executable
     kill_grace
     kill_validation
     local_keyword_fix

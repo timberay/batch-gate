@@ -25,7 +25,6 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
 pin_resource_readings
 source "$PROJECT_ROOT/bin/monitor.sh"   # verify_pid_identity
-BIN_DIR="$PROJECT_ROOT/bin"
 
 echo "=== Test: window-close drains in-flight jobs, marks run PARTIAL (A2) ==="
 
@@ -38,7 +37,6 @@ SCHED_PID=""
 SCHED_PID_2=""
 TMP_LOG=""
 TMP_LOG_2=""
-TEMP_SCHEDULER=""
 TEST_DB=""
 TRACKED_PIDS=()
 
@@ -62,23 +60,11 @@ cleanup() {
     pkill -P $$ 2>/dev/null
     [ -n "$TMP_LOG" ] && rm -f "$TMP_LOG"
     [ -n "$TMP_LOG_2" ] && rm -f "$TMP_LOG_2"
-    [ -n "$TEMP_SCHEDULER" ] && rm -f "$TEMP_SCHEDULER"
     [ -n "$TEST_DB" ] && cleanup_test_db "$TEST_DB"
 }
 trap cleanup EXIT
 
-# --- 1. Build a scheduler variant whose dummy task lasts long enough -----
-# The stock placeholder runs `sleep 2`, which finishes well before any
-# window boundary we can reliably wait for. Replace it with `sleep 120`
-# so jobs are still RUNNING when the window closes. The temp file lives
-# in BIN_DIR so its internal `source common.sh` resolves correctly.
-TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_window_close_XXXXXX.sh")
-sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 120"|' \
-    "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
-cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
-chmod +x "$TEMP_SCHEDULER"
-
-# --- 2. Seed an isolated DB with 3 active services -----------------------
+# --- Seed an isolated DB with 3 active services --------------------------
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
@@ -87,7 +73,7 @@ $DB_QUERY "INSERT INTO services (container_name, priority, is_active) VALUES
     ('svc-b', 1, 1),
     ('svc-c', 1, 1);"
 
-# --- 3. Set up a ~1-minute window that ends mid-test ---------------------
+# --- Set up a ~1-minute window that ends mid-test ------------------------
 # Wait until we have enough slack in the current minute that the scheduler
 # can launch and dispatch at least one job before the boundary fires.
 # If we are too close to the next minute, sleep until just after the tick
@@ -125,7 +111,8 @@ TMP_LOG=$(mktemp "$TMPDIR/test_window_close_during_run.XXXXXX.log")
 # Total wall-time we let the scheduler run: window remainder + drain grace.
 SCHED_TIMEOUT=$((WINDOW_REMAINING + 15))
 [ "$SCHED_TIMEOUT" -lt 30 ] && SCHED_TIMEOUT=30
-timeout "${SCHED_TIMEOUT}s" bash "$TEMP_SCHEDULER" >"$TMP_LOG" 2>&1 &
+# Keep jobs running long enough for the window to close.
+TEST_JOB_SLEEP=120 timeout "${SCHED_TIMEOUT}s" "$SCHEDULER" >"$TMP_LOG" 2>&1 &
 SCHED_PID=$!
 
 # --- 4. Wait until at least one job is RUNNING (contract assertion 1) ---
@@ -261,10 +248,10 @@ export END_TIME="23:59"
 export CHECK_INTERVAL=1
 
 TMP_LOG_2=$(mktemp "$TMPDIR/test_window_close_during_run_phase2.XXXXXX.log")
-# Use the stock scheduler (sleep 2) so jobs complete naturally — we only
+# Use the two-second test job so jobs complete naturally — we only
 # need to observe that a NEW run opens and is not blocked by the prior
 # PARTIAL row.
-timeout 20s "$BIN_DIR/scheduler.sh" >"$TMP_LOG_2" 2>&1 &
+timeout 20s "$SCHEDULER" >"$TMP_LOG_2" 2>&1 &
 SCHED_PID_2=$!
 
 NEW_RUN_ID=""

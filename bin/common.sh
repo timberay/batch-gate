@@ -141,6 +141,7 @@ load_env() {
 
     local keys=(
         DB_PATH LOG_DIR LOG_RETENTION_DAYS
+        JOB_EXECUTABLE
         START_TIME END_TIME
         RESOURCE_THRESHOLD CHECK_INTERVAL JOB_TIMEOUT_SEC JOB_IDLE_TIMEOUT
         IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD
@@ -206,6 +207,10 @@ resolve_paths() {
         LOG_DIR="$PROJECT_ROOT/$LOG_DIR"
     fi
     export LOG_DIR
+
+    if [[ -n "${JOB_EXECUTABLE:-}" && "$JOB_EXECUTABLE" != /* ]]; then
+        export JOB_EXECUTABLE="$PROJECT_ROOT/$JOB_EXECUTABLE"
+    fi
 
     # Includes the files SQLite opens along with the database.
     require_trusted "$DB_PATH" "$DB_PATH"-{wal,shm,journal} "$LOG_DIR/"

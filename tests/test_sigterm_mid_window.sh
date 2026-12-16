@@ -22,9 +22,7 @@
 # shared helper closure so both code paths share the same contract proof.
 #
 # Notes:
-# - The stock indexing placeholder is `sleep 2`, which would race past the
-#   signal. Build a temp scheduler whose placeholder is `sleep 60` so jobs
-#   are demonstrably in-flight when we deliver the signal.
+# - Use a 60-second test job so it is still in flight when we send the signal.
 # - The scheduler wraps each dispatch in
 #       ( trap '' SIGTERM SIGINT; run_indexing_task ... ) &
 #   so the subshell ignores SIGTERM/SIGINT. kill_process_tree must escalate
@@ -37,7 +35,6 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
 pin_resource_readings
 source "$PROJECT_ROOT/bin/monitor.sh"   # verify_pid_identity
-BIN_DIR="$PROJECT_ROOT/bin"
 
 echo "=== Test: SIGTERM/SIGINT mid-window — cleanup_and_exit contract (A3) ==="
 
@@ -49,7 +46,6 @@ fail() { echo "[Fail] $1"; FAIL=$((FAIL+1)); }
 # -----------------------------------------------------------------------
 # Shared state (set inside run_signal_case; cleaned up by trap)
 # -----------------------------------------------------------------------
-TEMP_SCHEDULER=""
 TEST_DB=""
 SCHEDULER_PID=""
 SCHEDULER_PID_2=""
@@ -76,21 +72,9 @@ cleanup_all() {
     pkill -P $$ 2>/dev/null
     [ -n "$TMP_LOG" ] && rm -f "$TMP_LOG"
     [ -n "$TMP_LOG_2" ] && rm -f "$TMP_LOG_2"
-    [ -n "$TEMP_SCHEDULER" ] && rm -f "$TEMP_SCHEDULER"
     [ -n "$TEST_DB" ] && cleanup_test_db "$TEST_DB"
 }
 trap cleanup_all EXIT
-
-# -----------------------------------------------------------------------
-# Build a scheduler variant whose dummy indexing task lasts long enough
-# to still be alive when we send the signal. Lives under BIN_DIR so its
-# internal `source common.sh` resolves correctly.
-# -----------------------------------------------------------------------
-TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_sigmid_XXXXXX.sh")
-sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 60"|' \
-    "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
-cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
-chmod +x "$TEMP_SCHEDULER"
 
 # Common scheduler env. Always-open window so the window never closes on
 # its own — the only thing that ends the scheduler is the signal we send.
@@ -157,7 +141,7 @@ run_signal_case() {
     # interactive-tty path the trap is designed to handle. Applied for
     # both signals for symmetry — it is a no-op for SIGTERM (SIGTERM is
     # not affected by the job-control inheritance quirk).
-    env --default-signal=INT bash "$TEMP_SCHEDULER" >"$TMP_LOG" 2>&1 &
+    TEST_JOB_SLEEP=60 env --default-signal=INT "$SCHEDULER" >"$TMP_LOG" 2>&1 &
     SCHEDULER_PID=$!
 
     # --- 2. Wait until at least one RUNNING job is registered ---------------
@@ -275,14 +259,14 @@ run_signal_case() {
     fi
 
     # --- 5. C6: restart with always-open window — new run is opened, prior
-    # ORPHANED rows do NOT block the next cycle. Use the stock scheduler
-    # (sleep 2) so dispatched jobs complete naturally and we can prove the
+    # ORPHANED rows do NOT block the next cycle. Use the two-second job so
+    # dispatched jobs complete naturally and we can prove the
     # full RUNNING -> COMPLETED lifecycle for the SAME service.
     echo ""
     echo "--- $TAG/C6: post-signal restart opens a fresh run ---"
 
     TMP_LOG_2=$(mktemp "$TMPDIR/test_sigterm_mid_window_${SIG}_phase2.XXXXXX.log")
-    bash "$BIN_DIR/scheduler.sh" >"$TMP_LOG_2" 2>&1 &
+    "$SCHEDULER" >"$TMP_LOG_2" 2>&1 &
     SCHEDULER_PID_2=$!
 
     local NEW_RUN_ID=""

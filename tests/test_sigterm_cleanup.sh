@@ -4,11 +4,7 @@
 # Test that SIGTERM triggers graceful cleanup of background processes.
 #
 # Reliability notes:
-# - The default `run_indexing_task` placeholder sleeps for only 2 seconds, so
-#   spawned jobs would race past SIGTERM before this test could send it.
-#   Mirror the test_idle_timeout.sh pattern: write a temp scheduler copy whose
-#   placeholder is replaced with `sleep 60`, ensuring the job is in-flight
-#   when SIGTERM arrives.
+# - Use a 60-second test job so it is still in flight when SIGTERM arrives.
 # - Use verify_pid_identity (PID + starttime) to confirm the original job
 #   process is gone, defending against PID reuse during the wait window.
 
@@ -16,7 +12,6 @@ PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_ROOT/tests/test_helper.sh"
 pin_resource_readings
 source "$PROJECT_ROOT/bin/monitor.sh"  # for verify_pid_identity
-BIN_DIR="$PROJECT_ROOT/bin"
 
 pass() { echo "[Pass] $1"; ((PASS++)); }
 fail() { echo "[Fail] $1"; ((FAIL++)); }
@@ -25,15 +20,6 @@ echo "=============================="
 echo "[Test] SIGTERM Cleanup"
 echo "=============================="
 
-# Build a scheduler variant whose indexing placeholder runs long enough to
-# still be alive when we send SIGTERM. Must live inside BIN_DIR so its
-# `source common.sh` resolves correctly.
-TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_sigterm_XXXXXX.sh")
-sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 60"|' \
-    "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
-cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
-chmod +x "$TEMP_SCHEDULER"
-
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
@@ -41,7 +27,6 @@ cleanup_all() {
     [ -n "$SCHEDULER_PID" ] && kill -KILL "$SCHEDULER_PID" 2>/dev/null
     [ -n "$SCHEDULER_PID" ] && wait "$SCHEDULER_PID" 2>/dev/null
     [ -n "$JOB_PID" ] && kill -KILL "$JOB_PID" 2>/dev/null
-    rm -f "$TEMP_SCHEDULER"
     cleanup_test_db "$TEST_DB"
 }
 trap cleanup_all EXIT
@@ -61,7 +46,7 @@ mkdir -p "$LOG_DIR"
 echo ""
 echo "[Case 1] SIGTERM terminates running job and marks it ORPHANED"
 
-bash "$TEMP_SCHEDULER" &
+TEST_JOB_SLEEP=60 "$SCHEDULER" &
 SCHEDULER_PID=$!
 
 # Poll until the scheduler has a RUNNING job recorded with a PID and

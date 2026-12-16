@@ -64,7 +64,7 @@ cleanup_b1a() {
 
 # Patch indexing task to a longer sleep so the RUNNING window is wide
 # enough for the race. We do this by exporting an override that the test
-# can rely on — but since run_indexing_task is hardcoded to `sleep 2`,
+# can rely on — but since the test job runs for only two seconds,
 # we need a longer service execution overlap. Instead, use sleep cycles
 # in the test: poll quickly for the RUNNING row, then fire --service
 # while the 2-second sleep is in flight.

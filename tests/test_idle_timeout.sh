@@ -124,16 +124,14 @@ fi
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 
-# Create a temp scheduler copy with sleep 120 instead of sleep 2 (so idle detection can trigger)
-# Must be created inside BIN_DIR so that source "$(dirname "${BASH_SOURCE[0]}")/common.sh" resolves correctly
-TEMP_SCHEDULER=$(mktemp "$BIN_DIR/scheduler_test_XXXXXX.sh")
-# Replace sleep 2 with a command that briefly uses CPU (dd) then sleeps long enough for idle detection.
-# The dd ensures CURRENT_CPU > 0 on first sample, then sleep 120 leaves CPU unchanged on subsequent
-# samples, satisfying the idle detection condition: CURRENT_CPU == LAST_CPU && CURRENT_CPU > 0.
-sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c '"'"'x=1; while [ $x -le 10000 ]; do x=$((x+1)); done; sleep 120'"'"'|' \
-    "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER"
-cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
-chmod +x "$TEMP_SCHEDULER"
+# Briefly use CPU, then sleep long enough for idle detection.
+CPU_THEN_IDLE_JOB="$TMPDIR/cpu-then-idle-job.sh"
+cat > "$CPU_THEN_IDLE_JOB" <<'JOB'
+#!/bin/bash
+for ((i = 0; i < 10000; i++)); do :; done
+sleep 120
+JOB
+chmod u+x "$CPU_THEN_IDLE_JOB" || exit 1
 
 # --- Integration Test: Idle Hang triggers TIMEOUT ---
 echo ""
@@ -149,7 +147,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=100
 
-RAO_TEST_RUN="$TMPDIR/case1" timeout 60s bash "$TEMP_SCHEDULER" &
+RAO_TEST_RUN="$TMPDIR/case1" JOB_EXECUTABLE="$CPU_THEN_IDLE_JOB" timeout 60s "$SCHEDULER" &
 SCHEDULER_PID=$!
 
 sleep 45 # Wait for idle timeout to trigger (15s + scheduler intervals + kill_process_tree grace period + buffer)
@@ -187,7 +185,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=100
 
-RAO_TEST_RUN="$TMPDIR/case2" timeout 30s bash "$TEMP_SCHEDULER" &
+RAO_TEST_RUN="$TMPDIR/case2" JOB_EXECUTABLE="$CPU_THEN_IDLE_JOB" timeout 30s "$SCHEDULER" &
 SCHEDULER_PID=$!
 
 sleep 20
@@ -212,13 +210,6 @@ sqlite3 "$TEST_DB" "DELETE FROM jobs;"
 sqlite3 "$TEST_DB" "DELETE FROM services;"
 sqlite3 "$TEST_DB" "INSERT INTO services (container_name, priority, is_active) VALUES ('zerocpu_svc', 1, 1);"
 
-# Create a scheduler variant that runs pure sleep (no CPU work at all)
-TEMP_SCHEDULER_ZEROCPU=$(mktemp "$BIN_DIR/scheduler_test_zerocpu_XXXXXX.sh")
-sed 's|timeout --kill-after=10s "\$MAX_DURATION" bash -c "sleep 2"|timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 120"|' \
-    "$BIN_DIR/scheduler.sh" > "$TEMP_SCHEDULER_ZEROCPU"
-cmp -s "$BIN_DIR/scheduler.sh" "$TEMP_SCHEDULER_ZEROCPU" && { echo "[Fail] placeholder substitution had no effect"; exit 1; }
-chmod +x "$TEMP_SCHEDULER_ZEROCPU"
-
 export JOB_IDLE_TIMEOUT=15
 export JOB_TIMEOUT_SEC=120
 export CHECK_INTERVAL=5
@@ -226,7 +217,7 @@ export START_TIME=00:00
 export END_TIME=23:59
 export RESOURCE_THRESHOLD=100
 
-RAO_TEST_RUN="$TMPDIR/case3" timeout 60s bash "$TEMP_SCHEDULER_ZEROCPU" &
+RAO_TEST_RUN="$TMPDIR/case3" TEST_JOB_SLEEP=120 timeout 60s "$SCHEDULER" &
 SCHEDULER_PID=$!
 
 sleep 45
@@ -244,11 +235,9 @@ kill $SCHEDULER_PID 2>/dev/null
 wait $SCHEDULER_PID 2>/dev/null
 kill_marked_processes "RAO_TEST_RUN=$TMPDIR/case3"
 sleep 1
-rm -f "$TEMP_SCHEDULER_ZEROCPU"
 
 # Cleanup
 cleanup_test_db "$TEST_DB"
-rm -f "$TEMP_SCHEDULER"
 
 echo ""
 echo "=============================="

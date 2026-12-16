@@ -23,7 +23,7 @@
 #   4. Run #2 opens cleanly on the next loop iteration (window is wide open)
 #      because svc-flaky is still pending for this session.
 #   5. Run #2 dispatches ONLY svc-flaky and it reaches COMPLETED — the dummy
-#      run_indexing_task is `sleep 2` which exits 0. svc-good already COMPLETED
+#      the two-second test job exits 0. svc-good already COMPLETED
 #      this session and must NOT get a row in run #2 (the per-service success
 #      gate keeps successful services from re-running the same night).
 #   6. Per-run counters: run #2's failed_count is 0 and completed_count is 1

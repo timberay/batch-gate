@@ -119,26 +119,31 @@ with their ids at every check. Fix the name by id:
 ```
 
 ### 5. Set the Command to Run
-The helper only has a placeholder command. If you do not change it, every job just
-sleeps for 2 seconds and is recorded as COMPLETED. One command is shared by all the
-boxes you added, and the name of the box comes in as `$CONTAINER_NAME`.
 
-In `bin/scheduler.sh`, find the function `run_indexing_task`. On the line marked
-`REPLACEME`, change only `bash -c "sleep 2"`. Keep `timeout ...` (the time limit) and
-`< /dev/null 2>&1` (blocks input) as they are. The line then looks like this:
-```bash
-timeout --kill-after=10s "$MAX_DURATION" docker exec "$CONTAINER_NAME" /usr/local/bin/indexer < /dev/null 2>&1
+Keep your workload in a separate executable file outside the project checkout so it
+survives updates. If it is a script, include a shebang and make it executable by the
+account running the scheduler, for example with `chmod u+x /home/batch/workloads/index-service`.
+Set its path in `.env`.
+
+```dotenv
+JOB_EXECUTABLE=/home/batch/workloads/index-service
 ```
-The command must exit with code 0 when it works. Code 0 is recorded as COMPLETED. Any
-other code is recorded as FAILED (or TIMEOUT if it runs past the time limit), and the
-box is tried again in the same time window.
+
+A relative path is resolved from the project root, and a path containing spaces can
+be set in single quotes. Both scheduled and manual runs execute the file directly
+with the service name as its sole argument (`$1` in a shell script). Exit code 0 is
+recorded as `COMPLETED`. A nonzero exit is recorded as `FAILED`, with exit code 124
+recorded as `TIMEOUT` by the existing `JOB_TIMEOUT_SEC` handling.
+
+Scheduled and manual runs require an existing executable that satisfies
+[File Permissions](#file-permissions). An invalid or missing setting prevents startup
+before any new job is recorded. `--status`, `--init` and `--purge-all` are available
+without a valid workload executable.
 
 Before you start, test it with one box:
 ```bash
 ./bin/scheduler.sh --service box-1
 ```
-When you get a new version, `bin/scheduler.sh` is replaced too, so check that your
-command is still there.
 
 ### 6. Start the Helper!
 ```bash
@@ -158,6 +163,9 @@ them up to `/`**. Each must:
 A shared directory such as `/tmp` is accepted only above an existing private directory
 (mode `700`) of the same account. Some systems make `/var/log` group-writable, so a
 `LOG_DIR` below it is refused there.
+
+For scheduled and manual runs, the same ownership, symlink and write-permission
+rules apply to `JOB_EXECUTABLE` and its parent directories.
 
 A script cannot detect that it was itself replaced, so install it from a source you
 trust into a directory that only you (or root) can change.
@@ -272,6 +280,7 @@ with code 1 before it writes anything:
 | `RESOURCE_THRESHOLD` | How busy the computer can be (%) | `70` |
 | `CHECK_INTERVAL` | Longest wait between checks, and the wait before failed jobs are tried again (seconds). After starting a job, or when a running job ends, the helper checks again within about 10 seconds | `300` |
 | `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
+| `JOB_EXECUTABLE` | Path to the executable that receives the service name | Unset (required for scheduled and manual runs) |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
 | `JOB_IDLE_TIMEOUT` | How long a job can be idle before timeout (seconds, 0=disabled) | `300` (`.env.example` sets `3600`) |
 | `LOG_RETENTION_DAYS` | How many days to keep old log files | `30` |
@@ -354,6 +363,7 @@ You can also run a single game:
 ./tests/test_init_with_in_flight.sh          # Check --init refuses while a live scheduler is running, sweeps stale RUNNING to ORPHANED when proceeding
 ./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running and proceeds past stale lock files; --init and --purge-all refuse while the lock is held without a PID and undo a failed change
 ./tests/test_service_option.sh               # Check if running one box right away works
+./tests/test_job_executable.sh               # Check workload settings, arguments, exit codes and timeouts
 ./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
 ./tests/test_status_output.sh                # Check the status reports
@@ -389,6 +399,13 @@ You can also run a single game:
 ```
 
 ## Upgrading
+
+If you previously edited `run_indexing_task` in `bin/scheduler.sh`, save your workload
+command before replacing the file. Move it into the external executable described in
+[Set the Command to Run](#5-set-the-command-to-run), replacing uses of `CONTAINER_NAME`
+with the service name passed as `$1`. Preserve the command's exit code in the script.
+Keep the executable and your `.env` with `JOB_EXECUTABLE` when deploying new versions,
+then verify the migrated command with a single manual run.
 
 Scripts now refuse to run from a project that other accounts can write to, and `.env` is
 no longer executed. Before restarting, follow [File Permissions](#file-permissions) and

@@ -50,7 +50,7 @@ run_in_sandbox() {
 
     # Run in the background so signals are handled at once; --default-signal
     # undoes the SIGINT/SIGQUIT ignore that bash gives background children.
-    env --default-signal -C "$sandbox/project" \
+    env -u JOB_EXECUTABLE -u TEST_JOB_SLEEP --default-signal -C "$sandbox/project" \
         RAO_TEST_SANDBOX="$sandbox/project" \
         HOME="$sandbox/home" TMPDIR="$sandbox/tmp" \
         DB_PATH="$sandbox/project/data/scheduler.db" LOG_DIR="$sandbox/project/logs" \
@@ -62,6 +62,9 @@ run_in_sandbox() {
 if [ ! -f "$PROJECT_ROOT/../.rao-test-sandbox" ] || [ ! "${RAO_TEST_SANDBOX:-}" -ef "$PROJECT_ROOT" ]; then
     run_in_sandbox "${BASH_SOURCE[1]}" "$@"
 fi
+
+export JOB_EXECUTABLE="$PROJECT_ROOT/tests/fixtures/sleep-job.sh"
+export TEST_JOB_SLEEP=2
 
 # Global test flags
 PASS=0

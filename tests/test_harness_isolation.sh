@@ -40,16 +40,18 @@ write_probe probe_paths <<'PROBE'
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 "$SCHEDULER" --status >/dev/null 2>&1 || exit 2
-printf '%s\n' "$PROJECT_ROOT" "$DB_PATH" "$LOG_DIR" "$HOME" "$TMPDIR"
+printf '%s\n' "$PROJECT_ROOT" "$DB_PATH" "$LOG_DIR" "$HOME" "$TMPDIR" "$JOB_EXECUTABLE"
 exit 7
 PROBE
 BEFORE=$(checkout_state)
 # Inherited variables must not defeat the isolation, not even a marker that
 # names the checkout itself.
 OUT=$(RAO_TEST_SANDBOX="$CHECKOUT" TMPDIR="$SANDBOXES/" DB_PATH="$CHECKOUT/data/scheduler.db" LOG_DIR="$CHECKOUT/logs" \
+    JOB_EXECUTABLE="$CHECKOUT/operational-job" \
     bash "$CHECKOUT/tests/test_probe_paths.sh")
 assert_eq "exit status of the test is passed through" "7" "$?"
-assert_eq "project, DB, logs, HOME and TMPDIR are all in the sandbox" "5" "$(grep -c "^$SANDBOXES/rao-test\." <<< "$OUT")"
+assert_eq "project, DB, logs, HOME, TMPDIR and the job executable are all in the sandbox" "6" \
+    "$(grep -c "^$SANDBOXES/rao-test\." <<< "$OUT")"
 assert_eq "checkout .env, data/ and logs/ are unchanged" "$BEFORE" "$(checkout_state)"
 assert_eq "checkout .env is not sourced" "no" "$([ -e "$TMPDIR/env_was_sourced" ] && echo yes || echo no)"
 assert_eq "sandbox is removed" "0" "$(leftover_sandboxes)"

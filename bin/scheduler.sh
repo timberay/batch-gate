@@ -367,22 +367,29 @@ WHERE run_id IS NULL
 "
 }
 
+validate_job_executable() {
+    if [ -z "${JOB_EXECUTABLE:-}" ]; then
+        echo "[Error] Refusing to start: set JOB_EXECUTABLE to the path of an executable file." >&2
+        return 1
+    fi
+    require_trusted "$JOB_EXECUTABLE" || return 1
+    if [ ! -f "$JOB_EXECUTABLE" ] || [ ! -x "$JOB_EXECUTABLE" ]; then
+        printf '[Error] Refusing to start: JOB_EXECUTABLE %q must be an existing executable file.\n' "$JOB_EXECUTABLE" >&2
+        return 1
+    fi
+}
+
 # Function to execute indexing task and return exit code
 run_indexing_task() {
-    local CONTAINER_NAME=$1
-    local MAX_DURATION=${JOB_TIMEOUT_SEC:-36000}
-    
-    # ----------------------------------------------------------------------
-    # [MODIFY] Enter the actual indexing command in the section below.
-    # e.g. docker exec "$CONTAINER_NAME" /usr/local/bin/indexer
-    # ----------------------------------------------------------------------
-    
+    local CONTAINER_NAME=$1 MAX_DURATION=${JOB_TIMEOUT_SEC:-36000}
+
+    # The file may have changed since the scheduler started.
+    validate_job_executable || return 1
     # Actual command execution (Keep stdin isolated, run with absolute timeout)
     # --kill-after=10s: SIGTERM the whole process group at MAX_DURATION; if any group
     # member is still alive 10s later, escalate to SIGKILL. Prevents grandchild leaks
     # when the wrapped command spawns subprocesses that ignore SIGTERM.
-    timeout --kill-after=10s "$MAX_DURATION" bash -c "sleep 2" < /dev/null 2>&1 # REPLACEME: docker exec "$CONTAINER_NAME" /usr/local/bin/indexer
-    return $?
+    timeout --kill-after=10s "$MAX_DURATION" "$JOB_EXECUTABLE" "$CONTAINER_NAME" < /dev/null 2>&1
 }
 
 # Kill an entire process tree: SIGTERM first, SIGKILL after grace period.
@@ -585,6 +592,8 @@ COMMIT;"); then
         log "All jobs and runs cleared. Services table preserved (configuration is not history)."
         exit 0
     fi
+
+    validate_job_executable || exit 1
 
     # Handle --service argument
     if [[ "$1" == "--service" ]]; then
@@ -1217,6 +1226,9 @@ FROM services s WHERE s.is_active=1;")
                         exec {svc_lock_fd}>>"$SVC_LOCK_FILE"
                         if ! flock -n -x "$svc_lock_fd" 2>/dev/null; then
                             log "Process check skip: external svc-lock held for $CONTAINER_NAME (orphan subshell from prior crash?). Skipping..."
+                            exec {svc_lock_fd}>&-
+                        elif ! JOB_EXECUTABLE_ERROR=$(validate_job_executable 2>&1); then
+                            log "Automatic dispatch deferred for '$CONTAINER_NAME' (JOB_EXECUTABLE). $JOB_EXECUTABLE_ERROR"
                             exec {svc_lock_fd}>&-
                         else
                             # 7. Execute Job — atomic INSERT-if-under-cap guards race with manual trigger (bin/scheduler.sh:180).

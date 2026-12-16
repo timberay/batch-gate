@@ -22,13 +22,13 @@ pass() { echo "[Pass] $1"; PASS=$((PASS+1)); }
 fail() { echo "[Fail] $1"; FAIL=$((FAIL+1)); }
 
 # A job ends when the test releases it. A service named fail-* fails at once.
-export TEST_JOB="$TMPDIR/job.sh"
-cat > "$TEST_JOB" <<'JOB'
+export JOB_EXECUTABLE="$TMPDIR/job.sh"
+cat > "$JOB_EXECUTABLE" <<'JOB'
+#!/bin/bash
 case "$1" in fail-*) exit 1 ;; esac
 until [ -e "$TMPDIR/release-$1" ]; do sleep 0.5; done
 JOB
-sed -i 's|bash -c "sleep 2" < /dev/null|bash "$TEST_JOB" "$CONTAINER_NAME" < /dev/null|' "$SCHEDULER"
-grep -qF 'bash "$TEST_JOB"' "$SCHEDULER" || { echo "[Fail] placeholder substitution had no effect"; exit 1; }
+chmod u+x "$JOB_EXECUTABLE" || exit 1
 
 export START_TIME="00:00" END_TIME="23:59" CHECK_INTERVAL=60 MAX_CONCURRENT_JOBS=3
 export RESOURCE_THRESHOLD=100 IOWAIT_THRESHOLD=100 SWAP_THRESHOLD=100 INODE_THRESHOLD=100
@@ -74,7 +74,7 @@ start_scheduler() {
     local name="$1" db="$2" held="$3" priority=9 pid service
     shift 3
     sqlite3 -bail "$db" < "$PROJECT_ROOT/sql/init_db.sql" >/dev/null || exit 1
-    bash -c 'bash "$TEST_JOB" "$1" & echo $! > "$TMPDIR/$1.pid"; exec sleep 600' _ "$held" &
+    bash -c '"$JOB_EXECUTABLE" "$1" & echo $! > "$TMPDIR/$1.pid"; exec sleep 600' _ "$held" &
     until [ -s "$TMPDIR/$held.pid" ]; do sleep 0.1; done
     pid=$(cat "$TMPDIR/$held.pid")
     sql "$db" "INSERT INTO services (container_name, is_active) VALUES ('$held', 0);
