@@ -98,26 +98,22 @@ require_trusted "$LOG_DIR/" || exit 1
 # Function to check if current time is within range
 # Supports cross-day ranges (e.g. 18:00 to 06:00)
 check_time_range() {
-    local START=$1
-    local END=$2
-    local CURRENT=${3:-$(date +%H:%M)}
-    
-    # Convert to minutes from midnight
-    local S_MIN=$(( $(date -d "$START" +%-H)*60 + $(date -d "$START" +%-M) ))
-    local E_MIN=$(( $(date -d "$END" +%-H)*60 + $(date -d "$END" +%-M) ))
-    local C_MIN=$(( $(date -d "$CURRENT" +%-H)*60 + $(date -d "$CURRENT" +%-M) ))
-    
-    if [ "$S_MIN" -le "$E_MIN" ]; then
-        if [ "$C_MIN" -ge "$S_MIN" ] && [ "$C_MIN" -lt "$E_MIN" ]; then
-            echo "true"; return 0
-        fi
-    else
-        # Cross-day (e.g. 18:00 to 06:00)
-        if [ "$C_MIN" -ge "$S_MIN" ] || [ "$C_MIN" -lt "$E_MIN" ]; then
-            echo "true"; return 0
+    local START="$1" END="$2" CURRENT="${3:-$(date +%H:%M)}"
+
+    # Compare validated HH:MM values even on days with skipped local times.
+    if [[ -n "$CURRENT" ]]; then
+        if [[ "$START" > "$END" ]]; then
+            if [[ ! "$CURRENT" < "$START" || "$CURRENT" < "$END" ]]; then
+                echo true
+                return 0
+            fi
+        elif [[ ! "$CURRENT" < "$START" && "$CURRENT" < "$END" ]]; then
+            echo true
+            return 0
         fi
     fi
-    echo "false"; return 1
+    echo false
+    return 1
 }
 
 # Resolve the most recent working-window *start* boundary as a
@@ -125,23 +121,89 @@ check_time_range() {
 # started_at column. Used to gate auto-run reopening to once per window
 # session: once a cycle completes within the current session, no new auto
 # run opens until the scheduler exits and re-enters the window (the next
-# night). Mirrors check_time_range's minute-of-day math so the two stay
+# night). Mirrors check_time_range's local time comparison so the two stay
 # consistent. For a cross-midnight window (e.g. 18:00->06:00), the post-
 # midnight "morning" part belongs to the PREVIOUS calendar day's session,
 # so the boundary is yesterday's START. Args: $1=START, $2=END,
-# $3=CURRENT (HH:MM, defaults to now — overridable for tests).
+# $3=CURRENT (HH:MM), $4=DAY (YYYY-MM-DD). Both default to now.
 current_window_start_dt() {
-    local START=$1
-    local END=$2
-    local CURRENT=${3:-$(date +%H:%M)}
-    local S_MIN=$(( $(date -d "$START" +%-H)*60 + $(date -d "$START" +%-M) ))
-    local E_MIN=$(( $(date -d "$END" +%-H)*60 + $(date -d "$END" +%-M) ))
-    local C_MIN=$(( $(date -d "$CURRENT" +%-H)*60 + $(date -d "$CURRENT" +%-M) ))
-    local DAY="today"
-    if [ "$S_MIN" -gt "$E_MIN" ] && [ "$C_MIN" -lt "$E_MIN" ]; then
-        DAY="yesterday"
+    local START="$1" END="$2" CURRENT="${3:-$(date +%H:%M)}" DAY="${4:-$(date +%F)}"
+    if [[ "$START" > "$END" && "$CURRENT" < "$END" ]]; then
+        DAY=$(date -u -d "$DAY -1 day" +%F) || return 1
     fi
-    echo "$(date -d "$DAY" +%Y-%m-%d) $START:00"
+    printf '%s %s:00\n' "$DAY" "$START"
+}
+
+# The optional clock snapshot uses the same format as the date call below.
+window_wait_limit() {
+    local START="$1" END="$2" WINDOW_START="$3" STEP="$4" CLOCK="${5-}"
+    local NOW DAY CURRENT SECOND OFFSET REMAINING
+    if [[ -z "$CLOCK" ]] && ! CLOCK=$(date '+%s %F %H:%M %S %::z'); then
+        echo 1
+        return
+    fi
+    read -r NOW DAY CURRENT SECOND OFFSET <<< "$CLOCK"
+    if ! check_time_range "$START" "$END" "$CURRENT" >/dev/null ||
+        [[ "$(current_window_start_dt "$START" "$END" "$CURRENT" "$DAY")" != "$WINDOW_START" ]]; then
+        echo 0
+        return
+    fi
+
+    REMAINING=$(( (10#${END:0:2} - 10#${CURRENT:0:2}) * 3600
+                 + (10#${END:3:2} - 10#${CURRENT:3:2}) * 60 - 10#$SECOND ))
+    if (( REMAINING < 0 )); then
+        REMAINING=$((REMAINING + 24 * 60 * 60))
+    fi
+    if (( STEP > REMAINING )); then
+        STEP=$REMAINING
+    fi
+
+    # Shorten the sleep near an offset change so the next check uses the new wall clock.
+    while (( STEP > 1 )); do
+        if [[ "$(date -d "@$((NOW + STEP))" +%::z)" == "$OFFSET" ]]; then
+            break
+        fi
+        STEP=$((STEP / 2))
+    done
+    printf '%s\n' "$STEP"
+}
+
+# SQL condition for the service aliased as s. Each started job counts once,
+# regardless of its outcome. A zero limit skips the history scan.
+attempt_limit_reached_sql() {
+    local WINDOW_START_SQL="$1" LIMIT="${2:-s.max_attempts_per_window}"
+    printf "(CASE WHEN %s=0 THEN 0 ELSE (
+        SELECT COUNT(*) FROM jobs a
+        WHERE a.service_id=s.id
+          AND a.status IN ('RUNNING','COMPLETED','FAILED','TIMEOUT','ORPHANED')
+          AND a.start_time >= (%s)
+    ) >= %s END)" "$LIMIT" "$WINDOW_START_SQL" "$LIMIT"
+}
+
+# Status and manual runs can run before the scheduler migrates an older database.
+attempt_limit_column_sql() {
+    local HAS_COLUMN
+    HAS_COLUMN=$("$DB_QUERY" "SELECT EXISTS (SELECT 1 FROM pragma_table_info('services') WHERE name='max_attempts_per_window');") || return 1
+    case "$HAS_COLUMN" in
+        1) echo 's.max_attempts_per_window' ;;
+        0) echo 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Use the same local clock as the INSERT after it acquires the database lock.
+# An out-of-hours manual start has no window boundary, so no attempts qualify.
+window_start_sql() {
+    local START="$1" END="$2" CURRENT="time('now','localtime')"
+    local TODAY_START="date('now','localtime') || ' $START:00'"
+    if [[ "$START" > "$END" ]]; then
+        printf "CASE WHEN %s >= '%s:00' THEN %s
+                     WHEN %s < '%s:00' THEN date('now','localtime','-1 day') || ' %s:00' END" \
+            "$CURRENT" "$START" "$TODAY_START" "$CURRENT" "$END" "$START"
+    else
+        printf "CASE WHEN %s >= '%s:00' AND %s < '%s:00' THEN %s END" \
+            "$CURRENT" "$START" "$CURRENT" "$END" "$TODAY_START"
+    fi
 }
 
 # Subroutine to log to console and DB if needed
@@ -421,6 +483,24 @@ runs_retention_cleanup() {
     local MIN_KEEP="${RUN_RETENTION_MIN:-90}"
     local KEEP_DAYS="${RUN_RETENTION_DAYS:-90}"
     local MANUAL_DAYS="${MANUAL_JOB_RETENTION_DAYS:-30}"
+    local START="${START_TIME:-18:00}" END="${END_TIME:-06:00}" CURRENT WINDOW_START
+    local KEEP_WINDOW_RUNS="" KEEP_WINDOW_JOBS=""
+
+    # Zero-day retention can otherwise forget attempts on restart or at midnight.
+    # Protect the active window's attempts and their parent runs until it closes.
+    if [ "$KEEP_DAYS" -eq 0 ] || [ "$MANUAL_DAYS" -eq 0 ]; then
+        CURRENT=$(date +%H:%M)
+        if check_time_range "$START" "$END" "$CURRENT" >/dev/null; then
+            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT")
+            KEEP_WINDOW_RUNS="AND NOT EXISTS (
+                SELECT 1 FROM jobs j JOIN services s ON s.id=j.service_id
+                WHERE j.run_id=runs.id AND j.status<>'WAITING' AND j.start_time >= '$WINDOW_START'
+                  AND s.max_attempts_per_window>0
+            )"
+            KEEP_WINDOW_JOBS="AND NOT (status<>'WAITING' AND start_time >= '$WINDOW_START'
+                AND EXISTS (SELECT 1 FROM services s WHERE s.id=jobs.service_id AND s.max_attempts_per_window>0))"
+        fi
+    fi
 
     # A finished run is KEPT if it is in either retention set:
     #   (a) the most-recent MIN_KEEP finished runs by id, OR
@@ -442,7 +522,8 @@ WHERE status != 'RUNNING'
       WHERE status != 'RUNNING'
       ORDER BY id DESC LIMIT $MIN_KEEP
   )
-  AND started_at < datetime('now','localtime','-$KEEP_DAYS days');
+  AND started_at < datetime('now','localtime','-$KEEP_DAYS days')
+  $KEEP_WINDOW_RUNS;
 
 -- Cascade: remove old jobs whose run is gone (orphaned by the delete above).
 -- Bounded by the day window so we never touch fresh jobs whose run row may
@@ -450,13 +531,15 @@ WHERE status != 'RUNNING'
 DELETE FROM jobs
 WHERE run_id IS NOT NULL
   AND start_time < datetime('now','localtime','-$KEEP_DAYS days')
-  AND run_id NOT IN (SELECT id FROM runs);
+  AND run_id NOT IN (SELECT id FROM runs)
+  $KEEP_WINDOW_JOBS;
 
 -- Manual jobs follow their own day-based retention.
 DELETE FROM jobs
 WHERE run_id IS NULL
   AND NOT (status='RUNNING' AND $MANUAL_RUNNING_JOB)
-  AND start_time < datetime('now','localtime','-$MANUAL_DAYS days');
+  AND start_time < datetime('now','localtime','-$MANUAL_DAYS days')
+  $KEEP_WINDOW_JOBS;
 "
 }
 
@@ -672,6 +755,7 @@ if [[ "${1-}" != "--no-run" ]]; then
         if check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
             WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME")
             MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
+            ATTEMPT_LIMIT=$(attempt_limit_column_sql) || exit 1
             # The total, successful services and detail rows use one snapshot.
             # Keep success independent of the most recent attempt.
             QUERY="WITH active_services AS (
@@ -680,6 +764,8 @@ if [[ "${1-}" != "--no-run" ]]; then
                        $VALID_SERVICE AS valid,
                        EXISTS (SELECT 1 FROM jobs
                                WHERE service_id=s.id AND status='COMPLETED' AND start_time >= '$WINDOW_START') AS succeeded,
+                       $ATTEMPT_LIMIT AS attempt_limit,
+                       $(attempt_limit_reached_sql "'$WINDOW_START'" "$ATTEMPT_LIMIT") AS attempt_limit_reached,
                        (SELECT id FROM jobs
                         WHERE service_id=s.id AND (status='RUNNING' OR start_time >= '$WINDOW_START')
                         ORDER BY (status='RUNNING') DESC, start_time DESC, id DESC LIMIT 1) AS latest_job
@@ -695,6 +781,7 @@ if [[ "${1-}" != "--no-run" ]]; then
                        WHEN j.status='RUNNING' THEN ''
                        WHEN NOT s.valid THEN 'Invalid service name or id'
                        WHEN s.succeeded THEN CASE WHEN j.status<>'COMPLETED' THEN 'Already succeeded in this window' END
+                       WHEN s.attempt_limit_reached THEN 'Attempt limit reached (' || s.attempt_limit || '); waiting for next window'
                        WHEN EXISTS (SELECT 1 FROM jobs WHERE service_id=s.id AND run_id=a.open_run)
                            THEN 'Waiting for next cycle'
                        WHEN a.running_count >= $MAX_CONCURRENT
@@ -901,6 +988,10 @@ COMMIT;"); then
         # that protects against indexing-phase thundering herd.
         # 0 starts no new job.
         MANUAL_MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
+        MANUAL_ATTEMPT_LIMIT=$(attempt_limit_column_sql) || exit 1
+        MANUAL_WINDOW_START=$(window_start_sql "${START_TIME:-18:00}" "${END_TIME:-06:00}")
+        MANUAL_ATTEMPT_LIMIT_REACHED="EXISTS (SELECT 1 FROM services s WHERE s.id=$S_ID
+            AND $(attempt_limit_reached_sql "$MANUAL_WINDOW_START" "$MANUAL_ATTEMPT_LIMIT"))"
 
         # Keep the guarded insert atomic and leave run_id unset so the job
         # counts toward the concurrency cap and stays out of cycle statistics.
@@ -909,11 +1000,17 @@ INSERT INTO jobs (service_id, status, start_time, pid, pid_starttime, process_st
 SELECT $S_ID, 'RUNNING', datetime('now', 'localtime'), $MANUAL_OWNER_PID, $MANUAL_OWNER_START, 'MANUAL_RUNNING' \
 WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MANUAL_MAX_CONCURRENT \
   AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$S_ID AND status='RUNNING') \
+  AND NOT $MANUAL_ATTEMPT_LIMIT_REACHED \
   AND $(next_id_ok jobs); \
-SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
+SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() \
+            WHEN $MANUAL_ATTEMPT_LIMIT_REACHED THEN 'ATTEMPT_LIMIT_REACHED' \
+            WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
 COMMIT;") || JOB_ID=""
 
-        if [ "$JOB_ID" = "OUT_OF_RANGE" ]; then
+        if [ "$JOB_ID" = "ATTEMPT_LIMIT_REACHED" ]; then
+            log "[Error] Attempt limit reached for '$S_NAME'. Waiting for next window."
+            exit 1
+        elif [ "$JOB_ID" = "OUT_OF_RANGE" ]; then
             log_out_of_range jobs
             exit 1
         elif ! valid_id "$JOB_ID" 0; then
@@ -1125,16 +1222,23 @@ COMMIT;") || JOB_ID=""
         done
     }
 
-    # Pause between two iterations of the main loop: SHORT_INTERVAL after a job
-    # was started, otherwise INTERVAL, cut short once a tracked job has ended.
-    # INTERVAL is also the shortest pause if it is below SHORT_INTERVAL.
     SHORT_INTERVAL=10
+    # With no argument, check for job events between short sleeps. An explicit
+    # interval keeps the usual full retry delay unless the window closes.
     wait_for_next_check() {
-        local LEFT=$INTERVAL STEP PID
-        while [ "$LEFT" -gt 0 ]; do
-            STEP=$((LEFT < SHORT_INTERVAL ? LEFT : SHORT_INTERVAL))
+        local LEFT=${1:-$INTERVAL} STEP PID
+        while (( LEFT > 0 )); do
+            STEP=$LEFT
+            if [ "$#" -eq 0 ] && (( STEP > SHORT_INTERVAL )); then
+                STEP=$SHORT_INTERVAL
+            fi
+            if [ -n "$WINDOW_START" ]; then
+                STEP=$(window_wait_limit "$START" "$END" "$WINDOW_START" "$STEP")
+                (( STEP > 0 )) || return 0
+            fi
             sleep "$STEP"
             LEFT=$((LEFT - STEP))
+            [ "$#" -eq 0 ] || continue
             [ "$JOB_STARTED" = true ] && return
             for PID in "${BG_PIDS[@]}"; do
                 case "$(get_process_state "$PID")" in
@@ -1287,7 +1391,9 @@ COMMIT;") || JOB_ID=""
         MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}  # 0 starts no new job
 
         # 2. Check Time Range — also tracks run lifecycle transitions.
-        if ! check_time_range "$START" "$END" > /dev/null; then
+        read -r CURRENT_DAY CURRENT_TIME <<< "$(date '+%F %H:%M')"
+        WINDOW_START=""
+        if ! check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
             # If we just exited the window with an open run that still has
             # incomplete services, drain in-flight background jobs (so no
             # RUNNING DB rows or off-hours processes linger) and then mark
@@ -1308,52 +1414,40 @@ COMMIT;") || JOB_ID=""
             fi
             log "Outside working hours ($START ~ $END). Sleeping..."
         else
-            # Per-service, once-per-session success gate.
-            #
-            # A service must run at least once per working-window session, and
-            # a service that has already SUCCEEDED (COMPLETED) within the
-            # current session must NOT run again until the next window — but a
-            # service that FAILED (or never finished) stays eligible to retry
-            # while we are still inside the window. PENDING counts active
-            # services that have no COMPLETED job since the window opened.
-            #
-            # When PENDING is 0 and no run is in flight, every active service
-            # has succeeded this session: the night's work is done, so we do
-            # NOT open a fresh run (which would otherwise re-dispatch everything
-            # — the user-reported "it runs again the same day" symptom). We wait
-            # for the next window entry instead. History-driven and DB-backed,
-            # so the decision survives a scheduler restart mid-window.
-            #
-            # COMPLETED jobs from any path count — including manual --service
-            # successes inside the window — so an operator-triggered success is
-            # not redundantly re-indexed by the auto loop the same night.
-            #
-            # A service with an invalid name or id can never run. It is left
-            # out here as well as in the candidate query below, or PENDING
-            # would stay above 0 and open one empty run after another.
-            WINDOW_START=$(current_window_start_dt "$START" "$END")
-            SESSION_STATE=$("$DB_QUERY" "SELECT \
-    COUNT(CASE WHEN $VALID_SERVICE \
-               AND NOT EXISTS (SELECT 1 FROM jobs j \
-                               WHERE j.service_id=s.id \
-                                 AND j.status='COMPLETED' \
-                                 AND j.start_time >= '$WINDOW_START') THEN 1 END), \
+            # Use history to count valid services still eligible for this
+            # window. Success and the attempt limit both survive a restart.
+            # Both manual and automatic jobs contribute to these checks.
+            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME" "$CURRENT_DAY")
+            ATTEMPT_LIMIT_REACHED=$(attempt_limit_reached_sql "'$WINDOW_START'")
+            SESSION_STATE=$("$DB_QUERY" "WITH service_state AS (
+    SELECT s.id, $VALID_SERVICE AS valid,
+           EXISTS (SELECT 1 FROM jobs j WHERE j.service_id=s.id
+                   AND j.status='COMPLETED' AND j.start_time >= '$WINDOW_START') AS succeeded,
+           $ATTEMPT_LIMIT_REACHED AS attempt_limit_reached
+    FROM services s WHERE s.is_active=1
+)
+SELECT COUNT(CASE WHEN valid AND NOT succeeded AND NOT attempt_limit_reached THEN 1 END),
     (SELECT COUNT(*) FROM runs WHERE status='RUNNING'), \
-    group_concat(CASE WHEN NOT $VALID_SERVICE THEN s.id END, ' ') \
-FROM services s WHERE s.is_active=1;")
-            IFS='|' read -r PENDING OPEN_RUNS INVALID_IDS <<< "$SESSION_STATE"
-            if ! valid_id "$PENDING" 0 || ! valid_id "$OPEN_RUNS" 0; then
+    COUNT(CASE WHEN valid AND NOT succeeded THEN 1 END),
+    group_concat(CASE WHEN NOT valid THEN id END, ' ')
+FROM service_state;")
+            IFS='|' read -r PENDING OPEN_RUNS UNSUCCEEDED INVALID_IDS <<< "$SESSION_STATE"
+            if ! valid_id "$PENDING" 0 || ! valid_id "$OPEN_RUNS" 0 || ! valid_id "$UNSUCCEEDED" 0; then
                 log "[Error] Failed to check pending-services state. Retrying in 30s..."
-                sleep 30
+                wait_for_next_check 30
                 continue
             fi
             if [ -n "$INVALID_IDS" ]; then
                 log "[Error] Not running active services with an invalid name or id: $INVALID_IDS. See \"Add Your Batch Jobs\" in README.md."
             fi
             if [ "$PENDING" -eq 0 ] && [ "$OPEN_RUNS" -eq 0 ]; then
-                log "All ${INVALID_IDS:+other }active services completed for this window session (since $WINDOW_START). Waiting for next window..."
+                if [ "$UNSUCCEEDED" -gt 0 ]; then
+                    log "Attempt limit reached for $UNSUCCEEDED service(s) in this window (since $WINDOW_START). Waiting for next window..."
+                else
+                    log "All ${INVALID_IDS:+other }active services completed for this window session (since $WINDOW_START). Waiting for next window..."
+                fi
                 CURRENT_RUN_ID=""
-                sleep "$INTERVAL"
+                wait_for_next_check "$INTERVAL"
                 continue
             fi
 
@@ -1364,11 +1458,11 @@ FROM services s WHERE s.is_active=1;")
                 # Only an operator can fix this, so say it once.
                 [ "$OUT_OF_RANGE_REPORTED" = "runs" ] || log_out_of_range runs
                 OUT_OF_RANGE_REPORTED="runs"
-                sleep 30
+                wait_for_next_check 30
                 continue
             elif ! valid_id "$CURRENT_RUN_ID"; then
                 log "[Error] Failed to open or recover a run. Retrying in 30s..."
-                sleep 30
+                wait_for_next_check 30
                 continue
             fi
 
@@ -1378,6 +1472,7 @@ FROM services s WHERE s.is_active=1;")
                        SELECT s.id, s.container_name, s.priority FROM services s
                        WHERE s.is_active=1
                        AND $VALID_SERVICE
+                       AND NOT $ATTEMPT_LIMIT_REACHED
                        AND NOT EXISTS (
                            SELECT 1 FROM jobs j
                            WHERE j.service_id = s.id AND j.run_id = $CURRENT_RUN_ID
@@ -1411,7 +1506,7 @@ FROM services s WHERE s.is_active=1;")
             NEXT_SERVICE=$("$DB_QUERY" "$QUERY")
             if [ $? -ne 0 ]; then
                 log "[Error] Database query failed while fetching next service. Retrying in 30s..."
-                sleep 30
+                wait_for_next_check 30
                 continue
             fi
             
@@ -1420,14 +1515,14 @@ FROM services s WHERE s.is_active=1;")
                 log "Run #$CURRENT_RUN_ID waiting: all pending services have running jobs."
             elif [ -z "$NEXT_SERVICE" ]; then
                 # Nothing left to dispatch in this run: every active service
-                # either already has a row in this run or has already succeeded
-                # this session. Close the run COMPLETED only once nothing is
+                # already has a row in this run, succeeded this session, or
+                # exhausted its attempts. Close the run COMPLETED once nothing is
                 # still RUNNING — closing while a background job is in flight
                 # would let the next iteration's per-session gate re-evaluate
                 # against a not-yet-final job state. If a service FAILED this
                 # run, the per-session gate decides on the next iteration
                 # whether to open a retry run (still pending) or wait for the
-                # next window (all succeeded).
+                # next window.
                 if [ -n "$CURRENT_RUN_ID" ]; then
                     if run_can_close_naturally "$CURRENT_RUN_ID"; then
                         log "Run #$CURRENT_RUN_ID closed COMPLETED (all dispatched services reached a terminal status)."
@@ -1435,7 +1530,7 @@ FROM services s WHERE s.is_active=1;")
                         CURRENT_RUN_ID=""
                         # The full interval even if a tracked job ends: the next
                         # iteration may retry the services that failed.
-                        sleep "$INTERVAL"
+                        wait_for_next_check "$INTERVAL"
                         continue
                     else
                         IN_FLIGHT=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE run_id=$CURRENT_RUN_ID AND status='RUNNING';")
@@ -1465,6 +1560,11 @@ FROM services s WHERE s.is_active=1;")
                     LOAD=$(get_cpu_load_average)
                     SWAP=$(get_swap_usage)
                     INODE=$(get_inode_usage)
+
+                    if [ "$(window_wait_limit "$START" "$END" "$WINDOW_START" 1)" -eq 0 ]; then
+                        log "Automatic dispatch skipped: working window closed."
+                        continue
+                    fi
 
                     check_thresholds "$CPU" "$MEM" "$DISK" "$DISKIO" "$NET" "$PROC" "$LOAD" "$IOWAIT" "$SWAP" "$INODE" "$THRESHOLD"
                     RESOURCE_STATE=$?
@@ -1508,13 +1608,16 @@ FROM services s WHERE s.is_active=1;")
                             exec {svc_lock_fd}>&-
                         else
                             # 7. Recheck admission under the lock. A manual run
-                            # can succeed between candidate selection and now.
+                            # can succeed or use an attempt after selection, and
+                            # the window can close while waiting for SQLite.
                             JOB_ID=$("$DB_QUERY" "BEGIN IMMEDIATE; \
 INSERT INTO jobs (service_id, run_id, status, start_time) \
 SELECT $NEXT_SERVICE_ID, $CURRENT_RUN_ID, 'RUNNING', datetime('now', 'localtime') \
-WHERE (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MAX_CONCURRENT \
+WHERE ($(window_start_sql "$START" "$END")) = '$WINDOW_START' \
+  AND (SELECT COUNT(*) FROM jobs WHERE status='RUNNING') < $MAX_CONCURRENT \
   AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='RUNNING') \
   AND NOT EXISTS (SELECT 1 FROM jobs WHERE service_id=$NEXT_SERVICE_ID AND status='COMPLETED' AND start_time >= '$WINDOW_START') \
+  AND NOT EXISTS (SELECT 1 FROM services s WHERE s.id=$NEXT_SERVICE_ID AND $ATTEMPT_LIMIT_REACHED) \
   AND $(next_id_ok jobs); \
 SELECT CASE WHEN changes() > 0 THEN last_insert_rowid() WHEN $(next_id_ok jobs) THEN 0 ELSE 'OUT_OF_RANGE' END; \
 COMMIT;") || JOB_ID=""

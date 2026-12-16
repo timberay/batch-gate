@@ -71,7 +71,7 @@ OUTPUT=$("$SCHEDULER" --status) || exit 1
 assert_eq "invalid active service shows why it cannot start" "1" \
     "$(grep -cE '^invalid service +\| WAITING .*Invalid service name or id' <<< "$OUTPUT")"
 
-# Place a worker completion between database calls without timing or sleeps.
+# Place a worker completion after the status snapshot without timing or sleeps.
 # A consistent report must show the state it read before that completion.
 "$DB_QUERY" "UPDATE services SET is_active=0 WHERE container_name='invalid service';
 UPDATE jobs SET status='RUNNING' WHERE run_id=3;" || exit 1
@@ -80,7 +80,9 @@ cat > "$DB_QUERY" <<'EOF'
 #!/bin/bash
 real_query="${BASH_SOURCE[0]%/*}/db_query_real.sh"
 "$real_query" "$@" || exit "$?"
-"$real_query" "UPDATE jobs SET status='COMPLETED' WHERE run_id=3;"
+if [[ "$1" == 'BEGIN;'* ]]; then
+    "$real_query" "UPDATE jobs SET status='COMPLETED' WHERE run_id=3;"
+fi
 EOF
 chmod u+x "$DB_QUERY" || exit 1
 

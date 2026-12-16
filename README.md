@@ -16,11 +16,17 @@ This is a Bash-based helper that organizes batch jobs for more than 70 service b
 - **Process Usage**: It counts how many other programs are running or waiting.
 - **Notebook Management (SQLite3)**: It keeps the list of boxes, rules, and history in a small notebook file.
 - **Cycle-Based History (Runs)**: Each scheduling cycle is recorded as one row in the `runs` table, replacing the previous timestamp-based "last 23 hours" model. A run opens on entry to the working window and closes when:
-  - every active service has either been attempted in that run or already succeeded in the current working window, and every job in the run has reached a terminal status (`COMPLETED`),
+  - every active service has been attempted in that run, already succeeded in the current working window, or reached its attempt limit, and every job in the run has reached a terminal status (`COMPLETED`),
   - the working window ends with services still pending (`PARTIAL`) — the scheduler terminates the cycle's in-flight background jobs and marks them `ORPHANED` with message `'Window closed'`,
   - the scheduler shuts down or recovers from a crash (`ABORTED`).
   Manual `--service <container>` jobs run outside any cycle (their `run_id` is `NULL`) and are retained per a separate day-based rule. Retention keeps `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)`.
-- **Run-Once-Per-Service-Per-Session**: Each active service is indexed at most **once per working-window session**. The scheduler keys this decision off job history: a service that already reached `COMPLETED` since the window opened is excluded from further dispatch until the **next** window (e.g. the next night), so a finished service is never re-run the same day. A service that `FAILED` (or never finished) stays eligible and is **retried** in a follow-on run while the window is still open. When every active service has succeeded for the session, the loop goes idle until the next window instead of opening a fresh run. The session boundary is the most recent `START_TIME`; for a cross-midnight window (e.g. `18:00`→`06:00`) the post-midnight hours belong to the same session that opened the evening before. Because the gate reads from the DB rather than in-memory state, it survives a scheduler restart mid-window. A successful manual `--service` run inside the window also counts, so the auto loop does not redundantly re-index a service an operator already handled that night.
+- **Working-Window Retries**: The scheduler stops dispatching a service automatically
+  once it succeeds in the window or reaches its configured attempt limit. A failed
+  service with attempts remaining can run again in a later cycle. When no service
+  remains eligible, the scheduler waits for the next window. The window starts at
+  `START_TIME`, so the hours after midnight in an `18:00`–`06:00` window belong to
+  the same window as the evening before. Both successful manual runs and the
+  attempt count are read from job history and survive a scheduler restart.
 - **Background Work**: It can start batch jobs in the background so it can do more than one thing at a time.
 - **Sequential Execution (--sequence)**: If you prefer to run only one task at a time, use the `--sequence` flag to wait for the current job to finish before starting the next one.
 - **Concurrency Cap (MAX_CONCURRENT_JOBS)**: It limits the number of jobs that can run at the same time (default 3). This stops the server from being overloaded when several jobs finish the light "download" stage together and suddenly all start the heavy "indexing" stage. Applies to both the scheduled loop and `--service` manual triggers, and is race-safe across both paths. `0` starts no new job on either path, while jobs that are already running are still tracked and finished.
@@ -69,7 +75,8 @@ resource-aware-orchestrator/
 
 The body check also uses `vmstat`, `nproc`, `awk`, `df` and `ip`. If it cannot take one of
 its readings, the helper starts no new job, logs `Cannot measure: ...` with the names of
-the readings, and tries again after `CHECK_INTERVAL`. If `Disk I/O` or `Network` stays in
+the readings, and waits for the next check. The wait can end sooner if a running job
+finishes or the working window closes. If `Disk I/O` or `Network` stays in
 that message although the tools are installed, set `DISK_DEVICE` or `NET_INTERFACE` in
 `.env` to a name listed by `iostat -dx` or `ip link`. `--status` and `--init` work without
 these tools.
@@ -117,6 +124,22 @@ with their ids at every check. Fix the name by id:
 ```bash
 ./bin/db_query.sh "UPDATE services SET container_name='box-3' WHERE id=3;"
 ```
+
+Set `max_attempts_per_window` for a service to limit its attempts in
+each working window. A value of `3` allows the first attempt and up to two
+retries. The default `0` allows unlimited attempts. To set the recommended
+limit for `box-1`, run:
+
+```bash
+./bin/db_query.sh "UPDATE services SET max_attempts_per_window=3 WHERE container_name='box-1';"
+```
+
+The scheduler reads the new limit on its next check. Each new working window
+starts a fresh count, including for windows that cross midnight. Scheduled and
+manual runs in the window share the limit. The scheduler keeps attempt history
+for services with a limit until the window closes. On an existing
+installation, start the updated scheduler once to add the setting before using
+the command above.
 
 ### 5. Set the Command to Run
 
@@ -250,13 +273,16 @@ New files, including those that jobs create, get `umask 077` (no access for othe
 ## How to Use It
 
 ### Run One Batch Job Now (--service)
-If you want to start one box right away, no matter what time it is:
+To start one box right away, including outside the scheduled working window:
 ```bash
 ./bin/scheduler.sh --service box-1
 ```
 
 The command waits for the job and returns its exit code. If the service is already
 running, the command exits with code `1` and prints `Service already running`.
+During the working window, it also exits with code `1` and prints `Attempt limit reached`
+if the service has used its configured attempts. Manual runs outside the window can
+still start when the concurrency and duplicate-run checks allow them.
 Stopping or restarting the scheduler process, or closing the scheduled working
 window, leaves the manual command running. If the manual command itself exits
 before recording a result, recovery records `ORPHANED` / `MANUAL_UNKNOWN`
@@ -300,7 +326,8 @@ If a service hasn't started, check these in order:
 1. Confirm the current time is within `START_TIME` and `END_TIME`.
 2. Confirm the service has `is_active=1` and its name follows [the naming rules](#4-add-your-batch-jobs).
 3. Check whether it has already succeeded during this window. A failure in the
-   current cycle waits for the next cycle before retrying.
+   current cycle waits for the next cycle before retrying. `Attempt limit reached`
+   means the service can next run automatically in a new working window.
 4. Check whether running jobs have reached `MAX_CONCURRENT_JOBS`.
 5. Look in the daily `scheduler_YYYYMMDD.log` under `LOG_DIR` for `Cannot measure`
    or `Resource limit exceeded` and the affected measurements.
@@ -379,7 +406,7 @@ with code 1 before it writes anything:
 | `START_TIME` | When work begins | `18:00` |
 | `END_TIME` | When work ends | `06:00` |
 | `RESOURCE_THRESHOLD` | How busy the computer can be (%) | `70` |
-| `CHECK_INTERVAL` | Longest wait between checks, and the wait before failed jobs are tried again (seconds). After starting a job, or when a running job ends, the helper checks again within about 10 seconds | `300` |
+| `CHECK_INTERVAL` | Longest wait between checks, and the wait before failed jobs are tried again (seconds). During a working window, the wait is capped at the time remaining until `END_TIME`. After starting a job, or when a running job ends, the helper checks again within about 10 seconds | `300` |
 | `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
 | `JOB_EXECUTABLE` | Path to the executable that receives the service name | Unset (required for scheduled and manual runs) |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
@@ -395,6 +422,9 @@ with code 1 before it writes anything:
 | `NET_INTERFACE` | Which internet pipe to watch | auto-detected (All) |
 | `MAX_BANDWIDTH` | Max speed of the internet (bytes per second, 0 = auto-detect) | auto-detected |
 | `DISK_DEVICE` | Which disk to watch | auto-detected (All) |
+
+If the working window ends while resource measurements are in progress, the
+scheduler skips that automatic start and closes the cycle as described above.
 
 If your existing `.env` has a positive `JOB_IDLE_TIMEOUT` such as `3600` from an older `.env.example`, that value still applies, so to disable idle termination, set `JOB_IDLE_TIMEOUT=0` in `.env` and restart the scheduler.
 

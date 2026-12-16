@@ -6,7 +6,9 @@ CREATE TABLE IF NOT EXISTS services (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     container_name TEXT UNIQUE NOT NULL,
     priority INTEGER DEFAULT 0,
-    is_active INTEGER DEFAULT 1
+    is_active INTEGER DEFAULT 1,
+    max_attempts_per_window INTEGER NOT NULL DEFAULT 0
+        CHECK (typeof(max_attempts_per_window)='integer' AND max_attempts_per_window BETWEEN 0 AND 999999999)
 );
 
 -- Runs Table — one row per scheduling cycle (nightly window or manual init)

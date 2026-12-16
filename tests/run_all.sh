@@ -10,6 +10,7 @@ TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # show up as MISSING instead of silently shrinking the run.
 TESTS=(
     async_concurrency
+    attempt_limit
     cap_slot_release
     cli_options
     concurrency_cap
@@ -77,6 +78,7 @@ TESTS=(
     svc_lock_orphan_defense
     threshold_boundary
     window_close_during_run
+    window_deadline
     window_end_drain
 )
 

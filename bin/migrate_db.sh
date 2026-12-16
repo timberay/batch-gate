@@ -84,6 +84,8 @@ echo "[Migration] Checking database schema for $DB_PATH..."
 
 # 1. Services Table Migrations
 add_column_if_missing "services" "is_active" "INTEGER DEFAULT 1" || exit 1
+add_column_if_missing "services" "max_attempts_per_window" \
+    "INTEGER NOT NULL DEFAULT 0 CHECK (typeof(max_attempts_per_window)='integer' AND max_attempts_per_window BETWEEN 0 AND 999999999)" || exit 1
 
 # 2. Jobs Table Migrations
 add_column_if_missing "jobs" "pid" "INTEGER" || exit 1
