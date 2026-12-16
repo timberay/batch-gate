@@ -1,25 +1,25 @@
 # Resource-Aware Orchestrator
 
-This is a Bash-based helper that organizes batch jobs for more than 70 service boxes. It checks how busy the computer is and works only when there is enough room and during the night.
+A Bash-based batch scheduler for Linux. It starts automatic jobs during configured working windows when resource limits and execution slots allow. Operators can also start individual services manually.
 
 ## Main Features
 
-- **Time-Based Work**: It only works during the hours you set (like 18:00 to 06:00).
+- **Working Windows**: Automatic jobs can start during the hours you set, including windows that cross midnight, such as `18:00` to `06:00`.
 - **Easy Settings**: It reads the rules from a simple `.env` file, so it's easy to change rules for different servers.
-- **Body Check (Resource Monitoring)**: 
+- **Body Check (Resource Monitoring)**:
   - **Brain (CPU)**: It checks how hard the brain is working right now (CPU Usage, Load Average, and I/O Wait).
   - **Thinking Space (Memory)**: It looks at the real space left for thinking (Available Memory and Swap Usage).
-  - **Internet (Network)**: It detects the speed and checks how much is being used across all physical interfaces.
-  - **Disk & Inodes**: It checks if the disks are busy or running out of indexing space (Disk Usage, Disk I/O, and Inode Usage) for all local partitions automatically.
+  - **Network**: It checks the configured interface or detects interfaces and uses their highest utilization.
+  - **Disk & Inodes**: It checks disk space and inode use across local device-backed filesystems, with a fallback to `/`. Disk I/O utilization is sampled on the configured disk or the detected root device.
 - **Dynamic Process Tracking**: It tracks the live status of each batch job, recovers lost processes after restarts, and safely times out jobs that exceed their absolute duration limit.
 - **Idle Detection**: The default `JOB_IDLE_TIMEOUT=0` lets scheduled jobs wait without CPU activity, such as during a download or while waiting for a container response. Set a positive value to stop a scheduled job after that many seconds of unchanged CPU time across its process tree. The absolute `JOB_TIMEOUT_SEC` limit still applies.
 - **Process Usage**: It counts how many other programs are running or waiting.
 - **Notebook Management (SQLite3)**: It keeps the list of boxes, rules, and history in a small notebook file.
-- **Cycle-Based History (Runs)**: Each scheduling cycle is recorded as one row in the `runs` table, replacing the previous timestamp-based "last 23 hours" model. A run opens on entry to the working window and closes when:
-  - every active service has been attempted in that run, already succeeded in the current working window, or reached its attempt limit, and every job in the run has reached a terminal status (`COMPLETED`),
-  - the working window ends with services still pending (`PARTIAL`) — the scheduler terminates the cycle's in-flight background jobs and marks them `ORPHANED` with message `'Window closed'`,
-  - the scheduler shuts down or recovers from a crash (`ABORTED`).
-  Manual `--service <container>` jobs run outside any cycle (their `run_id` is `NULL`) and are retained per a separate day-based rule. Retention keeps `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)`.
+- **Cycle-Based History (Runs)**: The scheduler opens a cycle when work is pending during a working window. Each cycle has a row in `runs` and closes with one of these statuses.
+  - `COMPLETED` means dispatch for the cycle has finished and all its jobs have reached a final status. The cycle can include failed jobs.
+  - `PARTIAL` marks a cycle still open when the working window closes. The scheduler terminates its in-flight automatic jobs and records them as `ORPHANED` with the message `Window closed`.
+  - `ABORTED` marks a cycle closed during shutdown or crash recovery.
+  Manual `--service NAME` jobs are recorded with `run_id=NULL` and have a separate retention setting.
 - **Working-Window Retries**: The scheduler stops dispatching a service automatically
   once it succeeds in the window or reaches its configured attempt limit. A failed
   service with attempts remaining can run again in a later cycle. When no service
@@ -28,17 +28,17 @@ This is a Bash-based helper that organizes batch jobs for more than 70 service b
   the same window as the evening before. Both successful manual runs and the
   attempt count are read from job history and survive a scheduler restart.
 - **Background Work**: It can start batch jobs in the background so it can do more than one thing at a time.
-- **Sequential Execution (--sequence)**: If you prefer to run only one task at a time, use the `--sequence` flag to wait for the current job to finish before starting the next one.
+- **Sequential Execution (`--sequence`)**: The scheduler dispatches one automatic job at a time. Manual jobs can still run when the shared concurrency cap allows them.
 - **Concurrency Cap (MAX_CONCURRENT_JOBS)**: It limits the number of jobs that can run at the same time (default 3). This stops the server from being overloaded when several jobs finish the light "download" stage together and suddenly all start the heavy "indexing" stage. Applies to both the scheduled loop and `--service` manual triggers, and is race-safe across both paths. `0` starts no new job on either path, while jobs that are already running are still tracked and finished.
 - **Duplicate-Dispatch Protection**: The scheduler skips services with a `RUNNING` job when selecting the next service. If every pending service is already running, the cycle stays open for the next scheduler check. Both scheduled and manual starts also check for a `RUNNING` job when inserting the job row. A duplicate `--service` request exits with code `1` and prints `Service already running`.
 - **Crash-Safe Per-Service Lock**: Scheduled and manual starts take the same exclusive `flock` on `${DB_PATH}.svc.<container>.lock`. A running job inherits the lock, so it can keep blocking another start if it outlives the process that launched it. The scheduler skips a service when it finds that lock held.
 - **Crash-Safe Recovery (PID + starttime identity)**: Each job records a process PID and its `/proc/<pid>/stat` starttime. After a restart, the scheduler verifies the recorded identity before resuming tracking of scheduled jobs. A live manual command keeps responsibility for recording its own result across scheduler restarts.
 - **Single-Instance Lock**: The scheduler holds an `flock` on a lock file at startup. A second scheduler launched against the same DB exits immediately, preventing two main loops from racing on job admission.
-- **Graceful Termination (KILL_GRACE_SEC)**: When killing a job tree, SIGTERM goes to the whole process group, then `KILL_GRACE_SEC` seconds (default 10) elapse before SIGKILL. The grace period gives SIGTERM-respecting workloads time to flush state. Identity is re-verified immediately before each signal pass so PID reuse during the wait window cannot redirect the SIGKILL to an unrelated process.
+- **Graceful Termination (`KILL_GRACE_SEC`)**: During process-tree cleanup, the scheduler sends `SIGTERM` to the job and its identified descendants, then waits `KILL_GRACE_SEC` seconds (default 10) before sending `SIGKILL` to survivors. When cleanup uses a recorded process start time, the scheduler checks that identity before each signal pass. The workload timeout uses its own 10-second grace period.
 - **Signal-Isolated Job Spawning**: Spawned job subshells trap-ignore SIGTERM/SIGINT. This way, when the scheduler receives a shutdown signal, `cleanup_and_exit` walks the recorded `BG_PIDS` deterministically rather than losing track because the broadcast already terminated children out of order.
-- **Fixed Checking Time**: It scans for new tasks on a schedule (like every 5 minutes), and sooner after it starts a job or when a running job ends.
+- **Scheduler Checks**: The default interval is five minutes, with earlier checks after dispatch or when a tracked job ends. During a working window, the scheduler caps waits at the time left until closing and rechecks the window before dispatch.
 - **Safe Notebook**: It uses special tricks (WAL and Busy Timeout) so many programs can talk to the notebook at the same time without problems.
-- **Automatic Schema Updates**: It automatically fixes the notebook layout (adds missing columns) every time it starts, so you don't have to worry about manual updates.
+- **Automatic Schema Updates**: Starting the scheduler loop checks the database schema and applies needed migrations.
 - **Status Reports**: Use the `--status` command to see a summary of what has been done.
 - **Independent Checking**: You can check the status even while the helper is working in the background.
 
@@ -59,7 +59,9 @@ resource-aware-orchestrator/
 ├── tests/
 │   ├── test_helper.sh  # Shared test utilities and assertions
 │   └── test_*.sh       # Test scripts for each module
-├── logs/               # A diary of every action the helper takes
+├── logs/
+│   ├── scheduler/      # Daily scheduler logs
+│   └── jobs/           # Workload output, grouped by database and service
 ├── .env.example        # A template for your own rules
 ├── .env                # Your own rules (you make this from the template)
 └── README.md           # This guide
@@ -68,13 +70,16 @@ resource-aware-orchestrator/
 ## How to Get Started
 
 ### 1. What You Need
-- Bash Shell (A special way to talk to Linux)
-- SQLite3 and sysstat (Tools for the helper to work). Install them yourself, for example
-  with `sudo apt-get install sqlite3 sysstat`; the helper never installs anything.
-- Docker (The boxes that need batch job execution)
+- Linux with Bash, SQLite3, GNU command-line tools such as `timeout`, `realpath`
+  and `sha256sum`, and `flock` from `util-linux`.
+- Monitoring tools including `vmstat`, `iostat`, `nproc`, `awk`, `df` and `ip`.
+  On Debian or Ubuntu, install missing packages with
+  `sudo apt-get install sqlite3 sysstat procps iproute2`.
+- Any tools called by your workload executable, such as Docker for a workload
+  that operates on containers.
 
-The body check also uses `vmstat`, `nproc`, `awk`, `df` and `ip`. If it cannot take one of
-its readings, the helper starts no new job, logs `Cannot measure: ...` with the names of
+If a resource measurement fails, the scheduler defers dispatch, logs
+`Cannot measure: ...` with the names of
 the readings, and waits for the next check. The wait can end sooner if a running job
 finishes or the working window closes. If `Disk I/O` or `Network` stays in
 that message although the tools are installed, set `DISK_DEVICE` or `NET_INTERFACE` in
@@ -179,6 +184,7 @@ chmod +x bin/*.sh
 ```
 
 Run `./bin/scheduler.sh --help` to see the available commands and their usage.
+Invalid options and argument combinations exit with an error before startup.
 
 ### Run as a User Service
 
@@ -235,8 +241,7 @@ journalctl --user -u resource-aware-orchestrator.service
 ```
 
 ### File Permissions
-Every script refuses to start, before it writes anything, if another local
-user could change what it uses. This covers the scripts in `bin/`, `.env`, the database
+Startup checks protect the scripts in `bin/`, `.env`, the database
 (with its `-wal`, `-shm` and `-journal` files) and `LOG_DIR`, and **every directory above
 them up to `/`**. Each must:
 - be owned by the account that runs the helper, or by root,
@@ -248,7 +253,8 @@ A shared directory such as `/tmp` is accepted only above an existing private dir
 `LOG_DIR` below it is refused there.
 
 For scheduled and manual runs, the same ownership, symlink and write-permission
-rules apply to `JOB_EXECUTABLE` and its parent directories.
+rules apply to `JOB_EXECUTABLE` and its parent directories. The scheduler also
+checks daily and job log paths before using them.
 
 A script cannot detect that it was itself replaced, so install it from a source you
 trust into a directory that only you (or root) can change.
@@ -296,29 +302,30 @@ The scheduler records standard output and standard error together in
 scheduled runs. The database key is the SHA-256 checksum of the normalized
 absolute database path, so different databases can share a `LOG_DIR`.
 For a failure or timeout, look for the job log path in the daily
-`LOG_DIR/scheduler/scheduler_YYYYMMDD.log` and open it to see the workload output. If the
-job log could not be opened, the scheduler log gives the attempted path and the
-reason. The workload is skipped and the attempt is recorded as `FAILED`.
+`LOG_DIR/scheduler/scheduler_YYYYMMDD.log` and open it to see the workload output.
+If the job log could not be opened, the scheduler log gives the attempted path
+and the reason. The workload is skipped and the attempt is recorded as `FAILED`.
 
 The daily cleanup uses `LOG_RETENTION_DAYS` for both kinds of log. It removes
 old daily log files in `LOG_DIR/scheduler/` only when they carry the scheduler's
 first-line marker. Files without the marker stay in place, even if the name
 matches. If an unmarked file occupies today's log path, the scheduler reports
 the conflict on standard error and continues writing messages to the console.
-Job log cleanup keeps files that are still in use.
+Job log cleanup runs under the current database's log directory and keeps files
+that are still in use.
 
 ### Check the Status (--status)
 ```bash
 ./bin/scheduler.sh --status
 ```
 
-During the working window, `Window progress` counts active services that have
-succeeded at least once since the window opened. Manual successes and successes
-from earlier cycles in the same window count. For example, when the final service
-is retrying, progress can still read `69/70 succeeded`. Each row shows the service's
+During the working window, `Window progress` counts each active service once if
+a manual or automatic job started in the window and succeeded. Successes from
+earlier cycles in the same window count. For example, when the final service is
+retrying, progress can still read `69/70 succeeded`. Each row shows the service's
 running job or latest result in the window. Running jobs, failures, timeouts and
 unknown results appear first. The cycle header updates its job counts as jobs
-finish, and outside the window the command shows the latest cycle history.
+finish. Outside the window, the command shows the latest cycle history.
 
 ```
 Run #1 [COMPLETED, trigger=auto] 2026-04-30 00:15:03 ~ 2026-04-30 01:45:03 | 3/3 done (C=2 F=1 T=0 O=0)
@@ -359,13 +366,10 @@ non-zero code.
 ```
 
 ### Wipe All History (--purge-all)
-Total wipe of all runs and jobs (services config preserved). Use this only when
-you genuinely want to discard all history. The previous destructive `--init`
-behavior was renamed to this flag in v1.1.
-
-Like `--init`, `--purge-all` holds the scheduler's lock, refuses while the scheduler is
-running, and either deletes everything or nothing. Stop the scheduler first: a running
-one would open a fresh run and dispatch every service again.
+Delete all job and cycle history from the database. Service definitions and log
+files are preserved. The command holds the scheduler's lock and deletes the
+history in one transaction. Stop the scheduler and let any running manual jobs
+finish before using this command so they can record their results.
 
 ```bash
 ./bin/scheduler.sh --purge-all
@@ -383,10 +387,13 @@ UPDATE sqlite_sequence SET seq=(SELECT ifnull(max(id), 0) FROM jobs) WHERE name=
 ```
 
 ### Run Jobs One by One (--sequence)
-If you want the helper to wait for each box to finish before starting the next one (no parallel work):
+To start one scheduled job at a time, run:
 ```bash
 ./bin/scheduler.sh --sequence
 ```
+
+Manual jobs still share `MAX_CONCURRENT_JOBS` with the scheduler. Set
+`MAX_CONCURRENT_JOBS=1` to limit scheduled and manual work to one running job in total.
 
 ### Changing the Rules
 You can change rules in the `.env` file. The helper reads it once, when it starts, so a
@@ -418,13 +425,13 @@ with code 1 before it writes anything:
 | `RUN_RETENTION_MIN` | Minimum number of finished runs to keep | `90` |
 | `RUN_RETENTION_DAYS` | Minimum days of run history to keep. Effective retention is `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)` | `90` |
 | `MANUAL_JOB_RETENTION_DAYS` | How long manual `--service` jobs (no `run_id`) are kept | `30` |
-| `KILL_GRACE_SEC` | Seconds between SIGTERM and SIGKILL when killing a job tree (allows graceful cleanup) | `10` |
+| `KILL_GRACE_SEC` | Seconds between `SIGTERM` and `SIGKILL` during scheduler process-tree cleanup | `10` |
 | `IOWAIT_THRESHOLD` | Max allowed I/O Wait (%) | `20` |
 | `SWAP_THRESHOLD` | Max allowed Swap usage (%) | `50` |
 | `INODE_THRESHOLD` | Max allowed Inode usage (%) | `90` |
-| `NET_INTERFACE` | Which internet pipe to watch | auto-detected (All) |
-| `MAX_BANDWIDTH` | Max speed of the internet (bytes per second, 0 = auto-detect) | auto-detected |
-| `DISK_DEVICE` | Which disk to watch | auto-detected (All) |
+| `NET_INTERFACE` | Network interface to monitor | Physical interfaces, or the default-route interface if none are found |
+| `MAX_BANDWIDTH` | Link speed in bytes per second. `0` uses the detected speed or a 100 Mbps fallback | `0` |
+| `DISK_DEVICE` | Device to sample for disk I/O utilization | Detected from the root filesystem |
 
 If the working window ends while resource measurements are in progress, the
 scheduler skips that automatic start and closes the cycle as described above.
@@ -459,7 +466,7 @@ leftover test processes are removed when the test ends or is interrupted.
 `test_resource_throttle_release.sh` takes real readings, so it needs `iostat`
 (package `sysstat`).
 
-You can also run a single game:
+Run an individual test with any of these commands:
 ```bash
 # Test Harness
 ./tests/test_harness_isolation.sh       # Check tests run isolated, stop on DB init failure, clean up when aborted, and run_all.sh catches missing/failing/unlisted tests
@@ -475,6 +482,7 @@ You can also run a single game:
 ./tests/test_sequence_mode.sh                    # Check if the helper can run boxes one by one
 ./tests/test_concurrency_cap.sh                  # Check that MAX_CONCURRENT_JOBS caps running jobs in both loop and --service paths
 ./tests/test_cap_slot_release.sh                 # Check cap slot-release granularity (freed slot allows exactly one new dispatch, not zero, not two), cap 0, the default cap, and refusal of invalid caps
+./tests/test_dispatch_speed.sh                   # Check that the scheduler fills free slots promptly and waits before retrying failures
 ./tests/test_idle_timeout.sh                     # Check if idle jobs (no CPU activity) are detected and stopped
 ./tests/test_default_idle_timeout.sh             # Check that a quiet job completes with the default idle policy
 ./tests/test_sigterm_cleanup.sh                  # Check if the helper cleans up on shutdown signal
@@ -482,6 +490,7 @@ You can also run a single game:
 ./tests/test_dedup_by_run.sh                     # Check auto-cycle dedup is scoped to run_id, replacing the 23h rolling window
 ./tests/test_failed_then_retry_next_cycle.sh     # Check a FAILED service is retried in a follow-on run while a service that already COMPLETED this session is NOT re-dispatched
 ./tests/test_no_rerun_same_session.sh            # Check a service that COMPLETED is not re-run within the same window session (waits for next window); cross-midnight window-start boundary unit coverage
+./tests/test_attempt_limit.sh                   # Check per-service limits, shared manual and automatic attempts, restart recovery, and the next window
 ./tests/test_premature_run_close.sh              # Check natural-completion close defers while jobs are still RUNNING (no premature COMPLETED)
 ./tests/test_running_service_candidates.sh       # Check a running service leaves slots for other services and the cycle stays open while blocked
 ./tests/test_service_added_mid_cycle.sh          # Check a service inserted mid-cycle joins the current run; once COMPLETED it is not re-run the same session
@@ -495,14 +504,17 @@ You can also run a single game:
 ./tests/test_manual_run_id.sh           # Check --service jobs pin run_id=NULL (excluded from cycle counters)
 ./tests/test_init_semantics.sh          # Check --init aborts the current run only (non-destructive)
 ./tests/test_status_runs.sh             # Check --status reports the latest run summary and counters
-./tests/test_retention.sh               # Check retention keeps MAX(RUN_RETENTION_MIN, RUN_RETENTION_DAYS)
-./tests/test_log_retention.sh           # Check scheduler log cleanup scope and failure reporting
+./tests/test_retention.sh               # Check history retention, including current-window successes with zero retention
+./tests/test_log_retention.sh           # Check that cleanup removes only marked daily logs and reports deletion failures
+./tests/test_job_logs.sh                # Check workload output, failure log paths, and retention of active logs
 ./tests/test_smoke_e2e.sh               # Drive the real bin/scheduler.sh end-to-end (--status / --service / main-loop COMPLETED + PARTIAL on window exit)
 ./tests/test_full_daily_cycle.sh        # Check full daily-cycle happy path end-to-end (18-assertion contract)
 ./tests/test_window_end_drain.sh        # Check drain_bg_jobs helper terminates tracked jobs and stamps DB
 ./tests/test_window_close_during_run.sh # Check window close mid-cycle drains in-flight jobs and marks run PARTIAL
+./tests/test_window_deadline.sh         # Check deadline-limited waits and dispatch near the end of a working window
 
 # Command Options
+./tests/test_cli_options.sh                  # Check help and invalid arguments without starting the scheduler
 ./tests/test_init_option.sh                  # Check the run-abort behavior of --init (and --purge-all wipe path)
 ./tests/test_init_with_in_flight.sh          # Check --init refuses while a live scheduler is running, sweeps stale RUNNING to ORPHANED when proceeding
 ./tests/test_purge_with_in_flight.sh         # Check --purge-all refuses while a live scheduler is running and proceeds past stale lock files; --init and --purge-all refuse while the lock is held without a PID and undo a failed change
@@ -511,6 +523,7 @@ You can also run a single game:
 ./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
 ./tests/test_status_output.sh                # Check the status reports
+./tests/test_status_window_progress.sh       # Check window progress across manual jobs, retries, and earlier cycles
 ./tests/test_status_partial_aborted.sh       # Check --status renders PARTIAL/ABORTED runs and ORPHANED rows coherently
 
 # Database
@@ -594,7 +607,7 @@ the `[Migration]` warning will tell you how many rows were affected. If
 the underlying processes are still running, terminate them manually: look
 up each PID recorded in the `jobs` table, confirm with
 `ps -o pid,user,lstart,args -p <pid>` that it is the job you expect, then
-`kill -TERM <pid>`. Do not kill by name pattern — it can hit unrelated
-processes. Otherwise wait — `KILL_GRACE_SEC` and the stale
-auto-expire path (2 × `JOB_TIMEOUT_SEC`) will eventually mark them
-TIMEOUT without attempting a kill.
+`kill -TERM <pid>`. Verify the identity of each process before sending a signal.
+After a legacy job's recorded age exceeds twice `JOB_TIMEOUT_SEC`, the stale-job
+sweep can mark its row `TIMEOUT`. This only updates the record for jobs without
+a recorded process start time.
