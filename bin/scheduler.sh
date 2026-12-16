@@ -94,6 +94,8 @@ fi
 mkdir -p "$LOG_DIR"
 # Check the result too: a default ACL can override umask.
 require_trusted "$LOG_DIR/" || exit 1
+SCHEDULER_LOG_DIR="$LOG_DIR/scheduler"
+SCHEDULER_LOG_MARKER='# Resource-Aware Orchestrator scheduler log'
 
 # Function to check if current time is within range
 # Supports cross-day ranges (e.g. 18:00 to 06:00)
@@ -206,12 +208,84 @@ window_start_sql() {
     fi
 }
 
-# Subroutine to log to console and DB if needed
-log() {
-    local LOG_FILE="$LOG_DIR/scheduler_$(date +%Y%m%d).log"
+scheduler_log_has_marker() {
+    local HEADER
+    # Match the complete first line, including its newline. A NUL ends the read early.
+    IFS= read -r -d '' -n "$((${#SCHEDULER_LOG_MARKER} + 1))" HEADER &&
+        [[ "$HEADER" == "$SCHEDULER_LOG_MARKER"$'\n' ]]
+}
+
+log() (
+    local LOG_FILE="$SCHEDULER_LOG_DIR/scheduler_$(date +%Y%m%d).log"
     local MESSAGE="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    local TEMP_FILE='' LINK_ERROR log_fd
     echo "$MESSAGE"
-    echo "$MESSAGE" >> "$LOG_FILE"
+
+    if [[ ! -e "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+        require_trusted "$SCHEDULER_LOG_DIR/" || return 1
+        if [ ! -d "$SCHEDULER_LOG_DIR" ]; then
+            mkdir -p -- "$SCHEDULER_LOG_DIR" || return 1
+            require_trusted "$SCHEDULER_LOG_DIR/" || return 1
+        fi
+
+        # Publish the complete first record and marker together. A concurrent
+        # writer that wins the link leaves a complete file for us to append to.
+        trap 'if [ -n "$TEMP_FILE" ]; then rm -f -- "$TEMP_FILE"; fi' EXIT
+        trap 'exit 1' HUP INT TERM
+        TEMP_FILE=$(mktemp -- "$SCHEDULER_LOG_DIR/.scheduler.XXXXXXXXXX") || return 1
+        printf '%s\n%s\n' "$SCHEDULER_LOG_MARKER" "$MESSAGE" >> "$TEMP_FILE" || return 1
+        if LINK_ERROR=$(ln -T -- "$TEMP_FILE" "$LOG_FILE" 2>&1); then
+            return 0
+        fi
+        if [[ ! -e "$LOG_FILE" && ! -L "$LOG_FILE" ]]; then
+            printf '[Error] Failed to create scheduler log %q: %s\n' "$LOG_FILE" "$LINK_ERROR" >&2
+            return 1
+        fi
+    fi
+
+    require_trusted "$SCHEDULER_LOG_DIR/" "$LOG_FILE" || return 1
+    exec {log_fd}<"$LOG_FILE" || return 1
+    if ! scheduler_log_has_marker <&"$log_fd"; then
+        printf '[Error] Refusing to append to scheduler log %q: missing creation marker.\n' "$LOG_FILE" >&2
+        return 1
+    fi
+    # Append to the file we checked without creating a new file at its path.
+    printf '%s\n' "$MESSAGE" >> "/proc/self/fd/$log_fd"
+)
+
+scheduler_logs_retention_cleanup() {
+    local FILES NAME FILE OLD_FILE ERROR FAILED=0
+    if ! ERROR=$(require_trusted "$SCHEDULER_LOG_DIR/" 2>&1); then
+        log "[Error] Failed to check scheduler logs in '$SCHEDULER_LOG_DIR': $ERROR"
+        return 1
+    fi
+    [ -d "$SCHEDULER_LOG_DIR" ] || return 0
+    if ! FILES=$(LC_ALL=C find -P "$SCHEDULER_LOG_DIR" -maxdepth 1 -type f \
+        -name 'scheduler_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log' \
+        -mtime +"$LOG_RETENTION_DAYS" -printf '%f\n' 2>&1); then
+        log "[Error] Failed to list old scheduler logs in '$SCHEDULER_LOG_DIR': ${FILES:-find returned an error}"
+        return 1
+    fi
+    while IFS= read -r NAME; do
+        [ -n "$NAME" ] || continue
+        FILE="$SCHEDULER_LOG_DIR/$NAME"
+        if ! ERROR=$(
+            exec 2>&1
+            require_trusted "$FILE" || exit 1
+            [ -f "$FILE" ] || exit 0
+            exec {log_fd}<"$FILE" || exit 1
+            scheduler_log_has_marker <&"$log_fd" || exit 0
+            # A writer could have updated the file since candidate selection.
+            OLD_FILE=$(LC_ALL=C find -P "$FILE" -maxdepth 0 -type f -mtime +"$LOG_RETENTION_DAYS" -print) || exit 1
+            if [[ -n "$OLD_FILE" && ! -L "$FILE" && "$FILE" -ef "/proc/self/fd/$log_fd" ]]; then
+                rm -- "$FILE"
+            fi
+        ); then
+            log "[Error] Failed to delete scheduler log '$FILE': ${ERROR:-no reason given}"
+            FAILED=1
+        fi
+    done <<< "$FILES"
+    return "$FAILED"
 }
 
 # Helper to format duration
@@ -820,7 +894,7 @@ if [[ "${1-}" != "--no-run" ]]; then
         if [ -n "$WINDOW_START" ]; then
             IFS='|' read -r WINDOW_SUCCEEDED WINDOW_TOTAL _ <<< "$STATUS_ROWS"
             printf 'Window progress: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
-            printf 'For resource measurements and limits, see the scheduler logs in %s.\n' "$LOG_DIR"
+            printf 'For resource measurements and limits, see the scheduler logs in %s.\n' "$SCHEDULER_LOG_DIR"
         else
             printf 'Outside working hours (%s to %s). Waiting for next window.\n' "$START" "$END"
         fi
@@ -1316,12 +1390,8 @@ COMMIT;") || JOB_ID=""
         CUR_DATE=$(date +%Y%m%d)
         if [ "$LAST_LOG_CLEANUP" != "$CUR_DATE" ]; then
             LOG_RETENTION_DAYS=${LOG_RETENTION_DAYS:-30}
-            if LOG_CLEANUP_ERROR=$(LC_ALL=C find -P "$LOG_DIR" -maxdepth 1 -type f \
-                -name 'scheduler_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].log' \
-                -mtime +"$LOG_RETENTION_DAYS" -delete 2>&1); then
+            if scheduler_logs_retention_cleanup; then
                 log "Cleaned up logs older than ${LOG_RETENTION_DAYS} days."
-            else
-                log "[Error] Failed to clean up scheduler logs in '$LOG_DIR': ${LOG_CLEANUP_ERROR:-find returned an error}"
             fi
             job_logs_retention_cleanup
             # Cycle history retention — runs older than the policy are pruned,

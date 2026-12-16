@@ -39,7 +39,7 @@ assert_output_file() {
     assert_eq "$service: stderr in the same job file" 0 "$(grep -Fxq "stderr $service" "$path" 2>/dev/null; echo $?)"
     if [ -n "$result_pattern" ]; then
         assert_eq "$service: scheduler result identifies the job file and exit status" 0 \
-            "$(grep -Fh -- "$path" "$LOG_DIR"/scheduler_*.log | grep -Eiq "$result_pattern"; echo $?)"
+            "$(grep -Fh -- "$path" "$LOG_DIR"/scheduler/scheduler_*.log | grep -Eiq "$result_pattern"; echo $?)"
     fi
 }
 
@@ -80,7 +80,7 @@ assert_eq 'log collision exits 1' 1 "$?"
 assert_eq 'log collision preserves the existing file' 'original job log' "$(cat "$collision")"
 assert_eq 'log collision is recorded as a failed job' FAILED "$("$DB_QUERY" "SELECT status FROM jobs WHERE id=$next_id;")"
 assert_eq 'log collision error includes the attempted path' 0 \
-    "$(grep -Fh -- "$collision" "$LOG_DIR"/scheduler_*.log | grep -Eiq 'cannot|failed|refus|exist'; echo $?)"
+    "$(grep -Fh -- "$collision" "$LOG_DIR"/scheduler/scheduler_*.log | grep -Eiq 'cannot|failed|refus|exist'; echo $?)"
 assert_ok 'colliding job does not run the workload' test ! -e "$TMPDIR/collision-marker"
 
 # Keep fixture IDs beyond the jobs started by this test.
@@ -161,7 +161,7 @@ done
 kill -TERM "$scheduler_pid" || exit 1
 wait "$scheduler_pid" || exit 1
 assert_ok 'scheduler log explains the unsuccessful job log cleanup' \
-    grep -Fq 'test job log cleanup: simulated deletion failure' "$LOG_DIR"/scheduler_*.log
+    grep -Fq 'test job log cleanup: simulated deletion failure' "$LOG_DIR"/scheduler/scheduler_*.log
 assert_ok 'cleanup failure preserves the original log' test -f "$failed_removal"
 
 print_test_summary

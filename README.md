@@ -296,13 +296,16 @@ The scheduler records standard output and standard error together in
 scheduled runs. The database key is the SHA-256 checksum of the normalized
 absolute database path, so different databases can share a `LOG_DIR`.
 For a failure or timeout, look for the job log path in the daily
-`LOG_DIR/scheduler_YYYYMMDD.log` and open it to see the workload output. If the
+`LOG_DIR/scheduler/scheduler_YYYYMMDD.log` and open it to see the workload output. If the
 job log could not be opened, the scheduler log gives the attempted path and the
 reason. The workload is skipped and the attempt is recorded as `FAILED`.
 
-The daily cleanup uses `LOG_RETENTION_DAYS` for both kinds of log. It looks at
-regular files with the scheduler's naming patterns and keeps job logs that are
-still in use.
+The daily cleanup uses `LOG_RETENTION_DAYS` for both kinds of log. It removes
+old daily log files in `LOG_DIR/scheduler/` only when they carry the scheduler's
+first-line marker. Files without the marker stay in place, even if the name
+matches. If an unmarked file occupies today's log path, the scheduler reports
+the conflict on standard error and continues writing messages to the console.
+Job log cleanup keeps files that are still in use.
 
 ### Check the Status (--status)
 ```bash
@@ -329,7 +332,7 @@ If a service hasn't started, check these in order:
    current cycle waits for the next cycle before retrying. `Attempt limit reached`
    means the service can next run automatically in a new working window.
 4. Check whether running jobs have reached `MAX_CONCURRENT_JOBS`.
-5. Look in the daily `scheduler_YYYYMMDD.log` under `LOG_DIR` for `Cannot measure`
+5. Look in `LOG_DIR/scheduler/scheduler_YYYYMMDD.log` for `Cannot measure`
    or `Resource limit exceeded` and the affected measurements.
 6. Look for an existing running job or a held service lock. If the scheduler was
    launched with `--sequence`, check the log for a job using that slot.
@@ -543,6 +546,10 @@ command before replacing the file. Move it into the external executable describe
 with the service name passed as `$1`. Preserve the command's exit code in the script.
 Keep the executable and your `.env` with `JOB_EXECUTABLE` when deploying new versions,
 then verify the migrated command with a single manual run and inspect its job log.
+
+New daily scheduler logs are written under `LOG_DIR/scheduler/`. Older daily
+logs directly under `LOG_DIR` stay in place and are outside the cleanup scope.
+Update log readers to use `LOG_DIR/scheduler/scheduler_YYYYMMDD.log` for new entries.
 
 Scripts now refuse to run from a project that other accounts can write to, and `.env` is
 no longer executed. Before restarting, follow [File Permissions](#file-permissions) and

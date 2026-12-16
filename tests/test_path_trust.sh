@@ -288,11 +288,17 @@ chmod 700 "$SHARED/private"; chmod 777 "$SHARED"
 refused "shared directory without the sticky bit" "chmod go-w" DB_PATH="$SHARED/private/scheduler.db"
 
 echo "=== 8. New files are private ==="
+# Keep a stable local date for the daily log fixtures below.
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ
 fresh_install
 rmdir "$INSTALL/logs"
 (umask 002; run scheduler)
 assert_eq "LOG_DIR is created with mode 700" "700" "$(stat -c %a "$INSTALL/logs")"
-assert_eq "log files are created with mode 600" "600" "$(stat -c %a "$INSTALL"/logs/*.log)"
+DAILY_DIR="$INSTALL/logs/scheduler"
+DAILY_LOG="$DAILY_DIR/scheduler_$(date +%Y%m%d).log"
+assert_eq "the daily log directory is created with mode 700" "700" "$(stat -c %a "$DAILY_DIR")"
+assert_eq "the daily log is created with mode 600" "600" "$(stat -c %a "$DAILY_LOG")"
 # A default ACL can override umask; imitate it with a mkdir that adds g+w.
 fresh_install
 rmdir "$INSTALL/logs"
@@ -302,5 +308,49 @@ chmod +x "$FAKE_BIN/mkdir"
 run scheduler
 assert_eq "a new LOG_DIR that turns out group-writable is refused" "1" "$?"
 assert_eq "nothing is logged there" "0" "$(find "$INSTALL/logs" -type f | wc -l)"
+rm -- "$FAKE_BIN/mkdir"
+ln -s /usr/bin/mkdir "$FAKE_BIN/mkdir"
+
+echo "=== 9. Daily log paths must be trusted ==="
+try_daily_log() {
+    # shellcheck disable=SC2016  # These arguments expand inside the child shell.
+    env -u DB_PATH -u LOG_DIR PATH="$FAKE_BIN" timeout 20 bash -c \
+        'source "$1" --no-run && log "$2"' _ "$INSTALL/bin/scheduler.sh" "$1"
+}
+
+seed_daily_log() {
+    fresh_install
+    try_daily_log 'original scheduler record' >/dev/null || exit 1
+    cp -- "$DAILY_LOG" "$TMPDIR/daily-log.expected" || exit 1
+}
+
+refused_daily_log() {
+    local path="$1" reason="$2" before
+    before=$(state)
+    try_daily_log 'record blocked by path trust' >/dev/null 2>"$ERR"
+    grep -F -- "$path" "$ERR" | grep -Fiq -- "$reason"
+    assert_eq "unsafe daily log path is diagnosed ($reason)" 0 "$?"
+    assert_eq "unsafe daily log path is left intact" "" "$(diff <(echo "$before") <(state))"
+    cmp -s -- "$TMPDIR/daily-log.expected" "$DAILY_LOG"
+    assert_eq "unsafe log or link target keeps its contents" 0 "$?"
+}
+
+seed_daily_log
+chmod g+w -- "$DAILY_DIR" || exit 1
+refused_daily_log "$DAILY_DIR" 'writable by group or others'
+
+seed_daily_log
+chmod g+w -- "$DAILY_LOG" || exit 1
+refused_daily_log "$DAILY_LOG" 'writable by group or others'
+
+seed_daily_log
+mv -- "$DAILY_DIR" "$TMPDIR/linked-daily-directory" &&
+    ln -s -- "$TMPDIR/linked-daily-directory" "$DAILY_DIR" || exit 1
+refused_daily_log "$DAILY_DIR" 'symbolic link'
+
+seed_daily_log
+mv -- "$DAILY_LOG" "$TMPDIR/linked-daily-file" &&
+    ln -s -- "$TMPDIR/linked-daily-file" "$DAILY_LOG" || exit 1
+refused_daily_log "$DAILY_LOG" 'symbolic link'
 
 print_test_summary
