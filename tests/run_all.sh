@@ -11,6 +11,7 @@ TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TESTS=(
     async_concurrency
     cap_slot_release
+    cli_options
     concurrency_cap
     db_busy_timeout_contention
     db_error_handling
@@ -32,6 +33,7 @@ TESTS=(
     input_validation
     instance_lock
     job_executable
+    job_logs
     kill_grace
     kill_validation
     local_keyword_fix
@@ -71,6 +73,7 @@ TESTS=(
     status_output
     status_partial_aborted
     status_runs
+    status_window_progress
     svc_lock_orphan_defense
     threshold_boundary
     window_close_during_run

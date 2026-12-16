@@ -2,6 +2,9 @@
 # tests/test_status_runs.sh — --status output includes the latest run summary.
 source "$(dirname "$0")/test_helper.sh"
 
+# Check the historical view independently of the host's clock.
+export START_TIME=00:00 END_TIME=00:00
+
 echo "=== Test: --status prints latest run summary header ==="
 
 TEST_DB=$(setup_test_db) || exit 1

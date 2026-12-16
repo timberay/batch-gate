@@ -3,6 +3,41 @@
 # bin/scheduler.sh
 # Resource-Aware Orchestrator Main Script
 
+# Handle arguments before checking settings or creating any runtime files.
+case "$#:${1-}" in
+    0:|1:--sequence|1:--status|1:--init|1:--purge-all|1:--no-run) ;;
+    1:--help)
+        printf '%s\n' \
+            'Usage: scheduler.sh [--help | --sequence | --status | --init | --purge-all | --service NAME]' \
+            '' \
+            'With no arguments, start the scheduler.' \
+            '  --help          Show this help and exit.' \
+            '  --sequence      Start the scheduler with one scheduled job at a time.' \
+            '  --status        Show working-window progress and job status.' \
+            '  --init          Close the open cycle as ABORTED and preserve history.' \
+            '  --purge-all     Delete all job and cycle history from the database. Keep service definitions and log files.' \
+            '  --service NAME  Run one named service now and return its exit code.'
+        exit 0
+        ;;
+    1:--service|2:--service)
+        if [[ -z "${2-}" ]]; then
+            printf '[Error] Please provide a container name. See --help for usage.\n' >&2
+            exit 1
+        elif [[ "$2" == -* ]]; then
+            printf '[Error] Invalid name input: %q. Expected a service name after --service.\n' "$2" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        {
+            printf '[Error] Invalid arguments:'
+            printf ' %q' "$@"
+            printf '\nSee --help for usage.\n'
+        } >&2
+        exit 1
+        ;;
+esac
+
 # Before executing common.sh, check it and every directory above it by the rules
 # of require_trusted in common.sh: owned by us or root, no symbolic link, not
 # writable by group or others, and a sticky shared directory such as /tmp only
@@ -40,6 +75,9 @@ check_common_sh "$COMMON_SH" || exit 1
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
 validate_settings || exit 1
+if [[ "${1-}" == "--service" ]]; then
+    validate_name "$2" || exit 1
+fi
 
 source "$PROJECT_ROOT/bin/monitor.sh"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
@@ -151,15 +189,16 @@ acquire_service_lock() {
 # Only the manual owner records an exit status. Recovery marks the result
 # unknown after confirmed loss and leaves unreadable identities for a later check.
 recover_manual_jobs() {
-    local FILTER=${1:-1} ROWS JID JPID JSTART CURRENT_START PROBE_ERROR UPDATED
-    if ! ROWS=$("$DB_QUERY" "SELECT id, pid, pid_starttime FROM jobs
+    local FILTER=${1:-1} ROWS JID JPID JSTART CNAME CURRENT_START PROBE_ERROR UPDATED
+    if ! ROWS=$("$DB_QUERY" "SELECT j.id, pid, pid_starttime, CASE WHEN $VALID_SERVICE THEN s.container_name END
+          FROM jobs j LEFT JOIN services s ON s.id=j.service_id
           WHERE status='RUNNING' AND $MANUAL_RUNNING_JOB AND ($FILTER)
-          AND id BETWEEN 1 AND $MAX_ID
+          AND j.id BETWEEN 1 AND $MAX_ID
           AND typeof(pid)='integer' AND typeof(pid_starttime)='integer';"); then
         log "[Error] Failed to look up manual jobs to recover."
         return 1
     fi
-    while IFS='|' read -r JID JPID JSTART; do
+    while IFS='|' read -r JID JPID JSTART CNAME; do
         if ! valid_id "$JID" || ! valid_id "$JPID" || ! valid_id "$JSTART"; then
             continue
         fi
@@ -186,7 +225,7 @@ recover_manual_jobs() {
               AND status='RUNNING' AND $MANUAL_RUNNING_JOB; SELECT changes();"); then
             log "[Error] Failed to mark manual job id=$JID as ORPHANED."
         elif [ "$UPDATED" = "1" ]; then
-            log "[Recovery] Manual owner lost for job id=$JID (PID=$JPID). Result is unknown."
+            log "[Recovery] Manual owner lost for job id=$JID (PID=$JPID). Result is unknown.$(job_log_note "$CNAME" "$JID")"
         fi
     done <<< "$ROWS"
 }
@@ -362,7 +401,7 @@ drain_bg_jobs() {
     local CNAME PID
     for CNAME in "${!BG_PIDS[@]}"; do
         PID=${BG_PIDS[$CNAME]}
-        log "Draining $CNAME (PID=$PID): $MSG"
+        log "Draining $CNAME (PID=$PID): $MSG$(tracked_job_log_note "$CNAME" "$PID")"
         kill_process_tree "$PID"
         "$DB_QUERY" "UPDATE jobs SET status='$STATUS', process_state='EXITED',
                    end_time=datetime('now', 'localtime'),
@@ -421,6 +460,69 @@ WHERE run_id IS NULL
 "
 }
 
+job_log_path() {
+    printf '%s/%s/job_%s.log' "$JOB_LOG_ROOT" "$1" "$2"
+}
+
+# Older jobs may have no file. Only link to an existing trusted log.
+job_log_note() {
+    local FILE
+    [ -n "${JOB_LOG_ROOT:-}" ] || return 0
+    validate_name "$1" 2>/dev/null && valid_id "$2" || return 0
+    FILE=$(job_log_path "$1" "$2")
+    if [ -f "$FILE" ] && require_trusted "$FILE" 2>/dev/null; then
+        printf ' Job log: %s' "$FILE"
+    fi
+}
+
+tracked_job_log_note() {
+    local JID
+    validate_name "$1" 2>/dev/null && valid_id "$2" 2 || return 0
+    JID=$("$DB_QUERY" "SELECT j.id FROM jobs j JOIN services s ON s.id=j.service_id
+         WHERE s.container_name='$1' AND j.pid=$2 AND j.status='RUNNING' AND NOT $MANUAL_RUNNING_JOB
+         ORDER BY j.id DESC LIMIT 1;") || return 1
+    job_log_note "$1" "$JID"
+}
+
+# Hold the lock on the log's open file description, which the workload also
+# inherits. Retention can then detect a live writer even after a restart.
+job_logs_retention_cleanup() {
+    local ROOT="$JOB_LOG_ROOT" FILES RELATIVE FILE ERROR LOCK_BUSY=75
+    [ -e "$ROOT" ] || [ -L "$ROOT" ] || return 0
+    if ! ERROR=$(require_trusted "$ROOT/" 2>&1); then
+        log "[Error] Failed to check job logs in '$ROOT': $ERROR"
+        return 1
+    fi
+    if ! FILES=$(LC_ALL=C find -P "$ROOT" -regextype posix-extended -mindepth 2 -maxdepth 2 -type f \
+        -regex '.*/[a-zA-Z0-9][a-zA-Z0-9._-]*/job_[1-9][0-9]{0,14}\.log' \
+        -mtime +"$LOG_RETENTION_DAYS" -printf '%P\n' 2>&1); then
+        log "[Error] Failed to list old job logs in '$ROOT': $FILES"
+        return 1
+    fi
+    while IFS= read -r RELATIVE; do
+        [ -n "$RELATIVE" ] || continue
+        validate_name "${RELATIVE%/*}" 2>/dev/null || continue
+        FILE="$ROOT/$RELATIVE"
+        if ! ERROR=$(
+            exec 2>&1
+            require_trusted "$FILE" && exec {log_fd}<"$FILE" || exit 1
+            flock -n -E "$LOCK_BUSY" "$log_fd"
+            case $? in
+                0) ;;
+                "$LOCK_BUSY") exit 0 ;;
+                *) exit 1 ;;
+            esac
+            # A writer could have updated the file since candidate selection.
+            OLD_FILE=$(LC_ALL=C find -P "$FILE" -maxdepth 0 -type f -mtime +"$LOG_RETENTION_DAYS" -print) || exit 1
+            if [[ -n "$OLD_FILE" && "$FILE" -ef "/proc/self/fd/$log_fd" ]]; then
+                rm -- "$FILE"
+            fi
+        ); then
+            log "[Error] Failed to delete job log '$FILE': ${ERROR:-no reason given}"
+        fi
+    done <<< "$FILES"
+}
+
 validate_job_executable() {
     if [ -z "${JOB_EXECUTABLE:-}" ]; then
         echo "[Error] Refusing to start: set JOB_EXECUTABLE to the path of an executable file." >&2
@@ -444,6 +546,32 @@ run_indexing_task() {
     # member is still alive 10s later, escalate to SIGKILL. Prevents grandchild leaks
     # when the wrapped command spawns subprocesses that ignore SIGTERM.
     timeout --kill-after=10s "$MAX_DURATION" "$JOB_EXECUTABLE" "$CONTAINER_NAME" < /dev/null 2>&1
+}
+
+run_indexing_task_with_log() {
+    local NAME="$1" JID="$2" FILE ERROR RESULT
+    FILE=$(job_log_path "$NAME" "$JID")
+    ERROR=$(
+        exec 2>&1
+        require_trusted "${FILE%/*}/" || exit 1
+        mkdir -p -- "${FILE%/*}" || exit 1
+        require_trusted "$FILE" || exit 1
+        set -C
+        exec {log_fd}>"$FILE" || exit 1
+        set +C
+        if ! flock -n "$log_fd"; then
+            echo 'Could not lock the job log for writing.'
+            exit 1
+        fi
+        run_indexing_task "$NAME" >&"$log_fd" 2>&1
+    )
+    RESULT=$?
+    if [ -n "$ERROR" ]; then
+        log "[Error] Failed to open job log '$FILE': $ERROR"
+    elif [ "$RESULT" -ne 0 ]; then
+        log "[Warning] Job id=$JID ($NAME) failed with exit code $RESULT. Job log: $FILE"
+    fi
+    return "$RESULT"
 }
 
 # Kill an entire process tree: SIGTERM first, SIGKILL after grace period.
@@ -506,58 +634,132 @@ kill_process_tree() {
 }
 
 # Main Execution Loop (Only run if not sourced with --no-run)
-if [[ "$1" != "--no-run" ]]; then
+if [[ "${1-}" != "--no-run" ]]; then
 
     MODE_SEQUENCE=false
-    for arg in "$@"; do
-        if [[ "$arg" == "--sequence" ]]; then
-            MODE_SEQUENCE=true
-        fi
-    done
+    if [[ "${1-}" == "--sequence" ]]; then
+        MODE_SEQUENCE=true
+    fi
 
     # Handle --status argument
-    if [[ "$1" == "--status" ]]; then
+    if [[ "${1-}" == "--status" ]]; then
         echo "[Batch Job Execution Summary]"
         echo "-------------------------------------------------------------------------------------------------------------"
 
         # Latest run summary on a single line, if a run exists
-        RUN_LINE=$("$DB_QUERY" "SELECT id, status, triggered_by, started_at, ended_at, completed_count, failed_count, timeout_count, orphaned_count, total_services FROM runs ORDER BY id DESC LIMIT 1;")
-        if [ -n "$RUN_LINE" ]; then
-            IFS='|' read -r RID RST RTR RSTART REND RC RF RT RO RTOT <<< "$RUN_LINE"
+        RUN_QUERY="WITH latest_run AS (
+            SELECT * FROM runs ORDER BY id DESC LIMIT 1
+        ), live_counts AS (
+            SELECT COUNT(CASE WHEN j.status='COMPLETED' THEN 1 END) AS completed,
+                   COUNT(CASE WHEN j.status='FAILED' THEN 1 END) AS failed,
+                   COUNT(CASE WHEN j.status='TIMEOUT' THEN 1 END) AS timed_out,
+                   COUNT(CASE WHEN j.status='ORPHANED' THEN 1 END) AS orphaned
+            FROM latest_run r JOIN jobs j ON j.run_id=r.id
+            WHERE r.status='RUNNING'
+        )
+        SELECT id, status, triggered_by, started_at, ended_at,
+               CASE WHEN status='RUNNING' THEN completed ELSE completed_count END,
+               CASE WHEN status='RUNNING' THEN failed ELSE failed_count END,
+               CASE WHEN status='RUNNING' THEN timed_out ELSE timeout_count END,
+               CASE WHEN status='RUNNING' THEN orphaned ELSE orphaned_count END,
+               total_services, (SELECT COUNT(*) FROM services)
+        FROM live_counts LEFT JOIN latest_run ON 1;"
+
+        START=${START_TIME:-18:00}
+        END=${END_TIME:-06:00}
+        CURRENT_TIME=$(date +%H:%M)
+        WINDOW_START=""
+        if check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
+            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME")
+            MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
+            # The total, successful services and detail rows use one snapshot.
+            # Keep success independent of the most recent attempt.
+            QUERY="WITH active_services AS (
+                SELECT s.id,
+                       replace(replace(replace(s.container_name, '|', '?'), char(10), ' '), char(13), ' ') AS name,
+                       $VALID_SERVICE AS valid,
+                       EXISTS (SELECT 1 FROM jobs
+                               WHERE service_id=s.id AND status='COMPLETED' AND start_time >= '$WINDOW_START') AS succeeded,
+                       (SELECT id FROM jobs
+                        WHERE service_id=s.id AND (status='RUNNING' OR start_time >= '$WINDOW_START')
+                        ORDER BY (status='RUNNING') DESC, start_time DESC, id DESC LIMIT 1) AS latest_job
+                FROM services s WHERE s.is_active=1
+            ), admission AS (
+                SELECT COUNT(*) AS running_count,
+                       (SELECT id FROM runs WHERE status='RUNNING' ORDER BY id DESC LIMIT 1) AS open_run
+                FROM jobs WHERE status='RUNNING'
+            )
+            SELECT SUM(s.succeeded) OVER (), COUNT(*) OVER (), s.name,
+                   COALESCE(j.status, 'WAITING'), COALESCE(j.process_state, '-'), j.start_time, j.duration,
+                   CASE
+                       WHEN j.status='RUNNING' THEN ''
+                       WHEN NOT s.valid THEN 'Invalid service name or id'
+                       WHEN s.succeeded THEN CASE WHEN j.status<>'COMPLETED' THEN 'Already succeeded in this window' END
+                       WHEN EXISTS (SELECT 1 FROM jobs WHERE service_id=s.id AND run_id=a.open_run)
+                           THEN 'Waiting for next cycle'
+                       WHEN a.running_count >= $MAX_CONCURRENT
+                           THEN 'Concurrency cap reached (' || a.running_count || '/$MAX_CONCURRENT)'
+                       ELSE 'Waiting for next scheduler check'
+                   END,
+                   replace(replace(j.message, char(10), ' '), char(13), ' ')
+            FROM active_services s LEFT JOIN jobs j ON j.id=s.latest_job CROSS JOIN admission a
+            ORDER BY CASE j.status
+                         WHEN 'RUNNING' THEN 0
+                         WHEN 'FAILED' THEN 1 WHEN 'TIMEOUT' THEN 1 WHEN 'ORPHANED' THEN 1
+                         WHEN 'COMPLETED' THEN 3 ELSE 2 END,
+                     j.start_time DESC, s.name, s.id;"
+        else
+            QUERY="WITH latest_run AS (SELECT MAX(id) AS id FROM runs)
+                   SELECT '', '', s.container_name, j.status, COALESCE(j.process_state, '-'), j.start_time, j.duration, '', j.message
+                   FROM services s CROSS JOIN latest_run r
+                   LEFT JOIN jobs j ON s.id=j.service_id AND (r.id IS NULL OR j.run_id=r.id)
+                   ORDER BY j.start_time DESC
+                   LIMIT CASE WHEN (SELECT id FROM latest_run) IS NULL THEN 50 ELSE 100 END;"
+        fi
+
+        # Keep the run summary, progress and table on the same read snapshot.
+        STATUS_SNAPSHOT=$("$DB_QUERY" "BEGIN; $RUN_QUERY $QUERY COMMIT;") || exit 1
+        RUN_LINE=${STATUS_SNAPSHOT%%$'\n'*}
+        IFS='|' read -r RID RST RTR RSTART REND RC RF RT RO RTOT TOTAL <<< "$RUN_LINE"
+        STATUS_ROWS=${STATUS_SNAPSHOT#"$RUN_LINE"}
+        STATUS_ROWS=${STATUS_ROWS#$'\n'}
+
+        if [ -n "$RID" ]; then
             DONE=$((RC + RF + RT + RO))
             printf "Run #%s [%s, trigger=%s] %s ~ %s | %s/%s done (C=%s F=%s T=%s O=%s)\n" \
                 "$RID" "$RST" "$RTR" "${RSTART:--}" "${REND:--}" "$DONE" "${RTOT:-?}" "$RC" "$RF" "$RT" "$RO"
+        fi
+
+        if [ -n "$WINDOW_START" ]; then
+            IFS='|' read -r WINDOW_SUCCEEDED WINDOW_TOTAL _ <<< "$STATUS_ROWS"
+            printf 'Window progress: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
+            printf 'For resource measurements and limits, see the scheduler logs in %s.\n' "$LOG_DIR"
+        else
+            printf 'Outside working hours (%s to %s). Waiting for next window.\n' "$START" "$END"
+        fi
+
+        if [ -n "$RID" ]; then
             echo "-------------------------------------------------------------------------------------------------------------"
         fi
 
         printf "%-25s | %-12s | %-10s | %-20s | %-12s | %-20s\n" "Service Name" "Status" "Process" "Start Time" "Duration" "Message"
         echo "-------------------------------------------------------------------------------------------------------------"
-
-        # Per-service table — scoped to the latest run if one exists, else last 50 rows
-        if [ -n "$RID" ]; then
-            QUERY="SELECT s.container_name, j.status, COALESCE(j.process_state, '-'), j.start_time, j.duration, j.message
-                   FROM services s
-                   LEFT JOIN jobs j ON s.id = j.service_id AND j.run_id = $RID
-                   ORDER BY (j.start_time IS NULL), j.start_time DESC LIMIT 100;"
-        else
-            QUERY="SELECT s.container_name, j.status, COALESCE(j.process_state, '-'), j.start_time, j.duration, j.message
-                   FROM services s
-                   LEFT JOIN jobs j ON s.id = j.service_id
-                   ORDER BY j.start_time DESC LIMIT 50;"
-        fi
-
-        "$DB_QUERY" "$QUERY" | while IFS='|' read -r name status proc_state start duration msg; do
-            [[ -z "$name" ]] && continue
+        while IFS='|' read -r _ _ name status proc_state start duration reason msg; do
+            [[ -z "$name" && -z "$status" ]] && continue
+            if [ -n "$reason" ]; then
+                msg="${msg:+$msg. }$reason"
+            fi
             F_DURATION=$(format_duration "$duration")
             printf "%-25s | %-12s | %-10s | %-20s | %-12s | %-20s\n" "$name" "${status:-WAITING}" "$proc_state" "${start:--}" "$F_DURATION" "${msg:--}"
-        done
+        done <<< "$STATUS_ROWS"
         echo "-------------------------------------------------------------------------------------------------------------"
 
-        TOTAL=$("$DB_QUERY" "SELECT count(*) FROM services;")
-        if [ -n "$RID" ]; then
-            echo "Total Services: $TOTAL | Run #$RID done: $DONE/$RTOT"
-        else
-            echo "Total Services: $TOTAL | (no runs yet)"
+        if [ -z "$WINDOW_START" ]; then
+            if [ -n "$RID" ]; then
+                echo "Total Services: $TOTAL | Run #$RID done: $DONE/$RTOT"
+            else
+                echo "Total Services: $TOTAL | (no runs yet)"
+            fi
         fi
         exit 0
     fi
@@ -592,7 +794,7 @@ if [[ "$1" != "--no-run" ]]; then
     # When proceeding, also marks the open run's still-RUNNING jobs as
     # ORPHANED so `--status` immediately reflects a coherent picture
     # (instead of waiting for the next scheduler boot's recovery sweep).
-    if [[ "$1" == "--init" ]]; then
+    if [[ "${1-}" == "--init" ]]; then
         acquire_scheduler_lock "--init"
 
         log "Aborting in-flight run (if any). History preserved."
@@ -635,7 +837,7 @@ COMMIT;"); then
     # Needs the scheduler lock: the per-service NOT EXISTS guard at INSERT time
     # can't stop an active main loop from dispatching every service again — the
     # rows it checks are precisely what we just deleted.
-    if [[ "$1" == "--purge-all" ]]; then
+    if [[ "${1-}" == "--purge-all" ]]; then
         acquire_scheduler_lock "--purge-all"
         log "[Warning] --purge-all: deleting ALL jobs and runs. This cannot be undone."
         # One line, so that sqlite3 skips COMMIT after an error.
@@ -649,17 +851,23 @@ COMMIT;"); then
 
     validate_job_executable || exit 1
 
+    # Job ids are local to a database. Keep jobs from different DBs separate
+    # even when their scheduler logs share a directory. The final dot keeps a
+    # trailing newline in the path from being stripped by command substitution.
+    if ! CANONICAL_DB_PATH=$(realpath -m -- "$DB_PATH" && printf '.'); then
+        log "[Error] Failed to resolve database path for job logs: '$DB_PATH'."
+        exit 1
+    fi
+    CANONICAL_DB_PATH=${CANONICAL_DB_PATH%$'\n.'}
+    if ! DB_LOG_KEY=$(printf '%s' "$CANONICAL_DB_PATH" | sha256sum); then
+        log "[Error] Failed to compute job log directory for database '$DB_PATH'."
+        exit 1
+    fi
+    JOB_LOG_ROOT="$LOG_DIR/jobs/${DB_LOG_KEY%% *}"
+
     # Handle --service argument
-    if [[ "$1" == "--service" ]]; then
-        TARGET_CONTAINER=$2
-        if [ -z "$TARGET_CONTAINER" ]; then
-            echo "[Error] Please provide a container name. Usage: $0 --service <container_name>"
-            exit 1
-        fi
-        
-        validate_name "$TARGET_CONTAINER" || exit 1
-        
-        S_NAME="$TARGET_CONTAINER"
+    if [[ "${1-}" == "--service" ]]; then
+        S_NAME="$2"
         if ! S_ID=$("$DB_QUERY" "SELECT id FROM services WHERE container_name='$S_NAME';"); then
             echo "[Error] Failed to look up service '$S_NAME' in database."
             exit 1
@@ -728,14 +936,14 @@ COMMIT;") || JOB_ID=""
         fi
 
         log "Manually starting batch job for $S_NAME..."
-        run_indexing_task "$S_NAME"
+        run_indexing_task_with_log "$S_NAME" "$JOB_ID"
         REAP_EXIT=$?
 
         case "$REAP_EXIT" in
             0)
                 MANUAL_STATUS=COMPLETED
                 MANUAL_MESSAGE=NULL
-                RESULT_LOG="Batch job $S_NAME completed successfully."
+                RESULT_LOG="Batch job $S_NAME completed successfully.$(job_log_note "$S_NAME" "$JOB_ID")"
                 ;;
             124)
                 MANUAL_STATUS=TIMEOUT
@@ -858,7 +1066,7 @@ COMMIT;") || JOB_ID=""
                     unset "BG_IDLE_SINCE[$CNAME]"
                     ;;
                 STOPPED)
-                    log "[Warning] Process stopped: $CNAME (PID=$PID). Terminating process tree..."
+                    log "[Warning] Process stopped: $CNAME (PID=$PID). Terminating process tree...$(tracked_job_log_note "$CNAME" "$PID")"
                     kill -CONT "$PID" 2>/dev/null
                     kill_process_tree "$PID"
                     wait "$PID" 2>/dev/null
@@ -895,7 +1103,7 @@ COMMIT;") || JOB_ID=""
                                 NOW=$(date +%s)
                                 local ELAPSED=$(( NOW - BG_IDLE_SINCE[$CNAME] ))
                                 if [ "$ELAPSED" -ge "$JOB_IDLE_TIMEOUT" ]; then
-                                    log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating..."
+                                    log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating...$(tracked_job_log_note "$CNAME" "$PID")"
                                     kill_process_tree "$PID"
                                     wait "$PID" 2>/dev/null
                                     "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Idle timeout after ${ELAPSED}s' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
@@ -964,12 +1172,12 @@ COMMIT;") || JOB_ID=""
                 log "[Error] Job id=$JID has an invalid service name, PID or starttime. Marking ORPHANED without kill."
                 "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN' WHERE id=$JID;"
             elif [ -n "$JSTART" ] && verify_pid_identity "$JPID" "$JSTART"; then
-                log "[Recovery] Restored job tracking for $JCNAME (PID=$JPID, starttime=$JSTART)"
+                log "[Recovery] Restored job tracking for $JCNAME (PID=$JPID, starttime=$JSTART)$(job_log_note "$JCNAME" "$JID")"
                 BG_PIDS["$JCNAME"]=$JPID
                 BG_PREV_STATE["$JCNAME"]="RUNNING"
                 RECOVERED_PIDS+=("$JPID")
             else
-                log "[Warning] PID $JPID for $JCNAME failed identity check (missing or mismatched starttime). Marking ORPHANED without kill."
+                log "[Warning] PID $JPID for $JCNAME failed identity check (missing or mismatched starttime). Marking ORPHANED without kill.$(job_log_note "$JCNAME" "$JID")"
                 "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN' WHERE id=$JID;"
             fi
         done <<< "$RECOVER_JOBS"
@@ -1011,6 +1219,7 @@ COMMIT;") || JOB_ID=""
             else
                 log "[Error] Failed to clean up scheduler logs in '$LOG_DIR': ${LOG_CLEANUP_ERROR:-find returned an error}"
             fi
+            job_logs_retention_cleanup
             # Cycle history retention — runs older than the policy are pruned,
             # along with their jobs. Manual jobs follow a separate day-based rule.
             runs_retention_cleanup
@@ -1047,7 +1256,7 @@ COMMIT;") || JOB_ID=""
                     "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id=$JID;"
                     continue
                 fi
-                log "[Warning] Expiring stale job id=$JID ($JCNAME, PID=$JPID)."
+                log "[Warning] Expiring stale job id=$JID ($JCNAME, PID=$JPID).$(job_log_note "$JCNAME" "$JID")"
                 # Only kill if PID identity still matches. After 2x JOB_TIMEOUT_SEC
                 # (default 20h) the original PID has almost certainly been recycled
                 # to a different process; killing it blindly would tear down an
@@ -1333,7 +1542,7 @@ COMMIT;") || JOB_ID=""
                                 # because SIGKILL cannot be trapped.
                                 # The subshell inherits svc_lock_fd at fork time and keeps
                                 # the lock alive across any scheduler-side crash.
-                                ( trap '' SIGTERM SIGINT; run_indexing_task "$CONTAINER_NAME" ) &
+                                ( trap '' SIGTERM SIGINT; run_indexing_task_with_log "$CONTAINER_NAME" "$JOB_ID" ) &
                                 PID=$!
                                 JOB_STARTED=true
                                 # Capture starttime alongside PID. PID alone is ambiguous

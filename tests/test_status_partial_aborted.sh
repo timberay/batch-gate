@@ -17,6 +17,9 @@
 
 source "$(dirname "$0")/test_helper.sh"
 
+# These cases exercise the historical view after a scheduling window.
+export START_TIME=00:00 END_TIME=00:00
+
 echo "=== Test: --status renders PARTIAL and ABORTED runs coherently ==="
 
 # Helper: assert OUTPUT contains a regex. Pretty-printed table cells are

@@ -130,11 +130,11 @@ pin_resource_readings() {
 # default DB.
 setup_test_db() {
     local test_db
-    test_db="$PROJECT_ROOT/data/$(basename "$0" .sh)_$$.db"
     mkdir -p "$PROJECT_ROOT/data" || return 1
-    rm -f "$test_db" "${test_db}-shm" "${test_db}-wal"
+    test_db=$(mktemp --suffix=.db "$PROJECT_ROOT/data/$(basename "$0" .sh)_XXXXXX") || return 1
     if ! sqlite3 -bail "$test_db" < "$PROJECT_ROOT/sql/init_db.sql" >&2; then
         echo "[Error] Test DB initialization failed: $test_db" >&2
+        cleanup_test_db "$test_db"
         return 1
     fi
     echo "$test_db"

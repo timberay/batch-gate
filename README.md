@@ -143,12 +143,72 @@ without a valid workload executable.
 Before you start, test it with one box:
 ```bash
 ./bin/scheduler.sh --service box-1
+./bin/scheduler.sh --status
 ```
+
+Check for `COMPLETED` and open the file shown after `Job log:` in the manual
+command output to see the workload output.
 
 ### 6. Start the Helper!
 ```bash
 chmod +x bin/*.sh
 ./bin/scheduler.sh
+```
+
+Run `./bin/scheduler.sh --help` to see the available commands and their usage.
+
+### Run as a User Service
+
+To keep the scheduler running, create `~/.config/systemd/user/resource-aware-orchestrator.service`
+for the account that owns the installation. Replace the example paths with that
+account's actual project path.
+
+```ini
+[Unit]
+Description=Resource-Aware Orchestrator
+
+[Service]
+Type=simple
+WorkingDirectory=/home/batch/resource-aware-orchestrator
+ExecStart=/home/batch/resource-aware-orchestrator/bin/scheduler.sh
+Restart=on-failure
+KillMode=mixed
+TimeoutStopSec=120
+
+[Install]
+WantedBy=default.target
+```
+
+Choose `TimeoutStopSec` long enough for all scheduled jobs to finish their
+shutdown grace periods. The scheduler handles scheduled jobs on termination and
+records their results. Manual `--service` commands run independently.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now resource-aware-orchestrator.service
+systemctl --user status resource-aware-orchestrator.service
+journalctl --user -u resource-aware-orchestrator.service
+```
+
+For the user service to run without an active login, enable lingering for that
+account if needed, for example `loginctl enable-linger batch`. To stop the service,
+run:
+
+```bash
+systemctl --user stop resource-aware-orchestrator.service
+```
+
+After changing `.env`, restart the service to apply the settings:
+
+```bash
+systemctl --user restart resource-aware-orchestrator.service
+```
+
+Wait for the command to finish, then inspect the status and scheduler log.
+
+```bash
+./bin/scheduler.sh --status
+journalctl --user -u resource-aware-orchestrator.service
 ```
 
 ### File Permissions
@@ -203,16 +263,49 @@ before recording a result, recovery records `ORPHANED` / `MANUAL_UNKNOWN`
 once it confirms the owner is gone. A surviving job still holds the service lock
 until it releases its inherited file descriptor.
 
+### Read Job Output
+
+The scheduler records standard output and standard error together in
+`LOG_DIR/jobs/<database-key>/<service>/job_<job-number>.log` for both manual and
+scheduled runs. The database key is the SHA-256 checksum of the normalized
+absolute database path, so different databases can share a `LOG_DIR`.
+For a failure or timeout, look for the job log path in the daily
+`LOG_DIR/scheduler_YYYYMMDD.log` and open it to see the workload output. If the
+job log could not be opened, the scheduler log gives the attempted path and the
+reason. The workload is skipped and the attempt is recorded as `FAILED`.
+
+The daily cleanup uses `LOG_RETENTION_DAYS` for both kinds of log. It looks at
+regular files with the scheduler's naming patterns and keeps job logs that are
+still in use.
+
 ### Check the Status (--status)
-See a summary of what the helper is doing, including the real-time process state (like RUNNING, SLEEPING, or DISK_WAIT). The header shows the current/most-recent run with per-status counts (`C/F/T/O` = Completed / Failed / Timeout / Orphaned):
 ```bash
 ./bin/scheduler.sh --status
 ```
 
-Example header line:
+During the working window, `Window progress` counts active services that have
+succeeded at least once since the window opened. Manual successes and successes
+from earlier cycles in the same window count. For example, when the final service
+is retrying, progress can still read `69/70 succeeded`. Each row shows the service's
+running job or latest result in the window. Running jobs, failures, timeouts and
+unknown results appear first. The cycle header updates its job counts as jobs
+finish, and outside the window the command shows the latest cycle history.
+
 ```
 Run #1 [COMPLETED, trigger=auto] 2026-04-30 00:15:03 ~ 2026-04-30 01:45:03 | 3/3 done (C=2 F=1 T=0 O=0)
 ```
+
+If a service hasn't started, check these in order:
+
+1. Confirm the current time is within `START_TIME` and `END_TIME`.
+2. Confirm the service has `is_active=1` and its name follows [the naming rules](#4-add-your-batch-jobs).
+3. Check whether it has already succeeded during this window. A failure in the
+   current cycle waits for the next cycle before retrying.
+4. Check whether running jobs have reached `MAX_CONCURRENT_JOBS`.
+5. Look in the daily `scheduler_YYYYMMDD.log` under `LOG_DIR` for `Cannot measure`
+   or `Resource limit exceeded` and the affected measurements.
+6. Look for an existing running job or a held service lock. If the scheduler was
+   launched with `--sequence`, check the log for a job using that slot.
 
 ### Recover a Stuck Cycle (--init)
 Close the in-flight run as `ABORTED` and exit, sweeping any still-`RUNNING`
@@ -291,7 +384,7 @@ with code 1 before it writes anything:
 | `JOB_EXECUTABLE` | Path to the executable that receives the service name | Unset (required for scheduled and manual runs) |
 | `JOB_TIMEOUT_SEC` | Max allowed execution time for a job (seconds) | `36000` |
 | `JOB_IDLE_TIMEOUT` | Seconds of unchanged CPU time before stopping a scheduled job (0 = disabled) | `0` |
-| `LOG_RETENTION_DAYS` | Retention by modification time for regular `scheduler_YYYYMMDD.log` files directly in `LOG_DIR` | `30` |
+| `LOG_RETENTION_DAYS` | Retention by modification time for scheduler and job logs under `LOG_DIR` | `30` |
 | `RUN_RETENTION_MIN` | Minimum number of finished runs to keep | `90` |
 | `RUN_RETENTION_DAYS` | Minimum days of run history to keep. Effective retention is `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)` | `90` |
 | `MANUAL_JOB_RETENTION_DAYS` | How long manual `--service` jobs (no `run_id`) are kept | `30` |
@@ -419,7 +512,7 @@ command before replacing the file. Move it into the external executable describe
 [Set the Command to Run](#5-set-the-command-to-run), replacing uses of `CONTAINER_NAME`
 with the service name passed as `$1`. Preserve the command's exit code in the script.
 Keep the executable and your `.env` with `JOB_EXECUTABLE` when deploying new versions,
-then verify the migrated command with a single manual run.
+then verify the migrated command with a single manual run and inspect its job log.
 
 Scripts now refuse to run from a project that other accounts can write to, and `.env` is
 no longer executed. Before restarting, follow [File Permissions](#file-permissions) and
