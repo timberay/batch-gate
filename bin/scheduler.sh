@@ -557,22 +557,23 @@ runs_retention_cleanup() {
     local MIN_KEEP="${RUN_RETENTION_MIN:-90}"
     local KEEP_DAYS="${RUN_RETENTION_DAYS:-90}"
     local MANUAL_DAYS="${MANUAL_JOB_RETENTION_DAYS:-30}"
-    local START="${START_TIME:-18:00}" END="${END_TIME:-06:00}" CURRENT WINDOW_START
-    local KEEP_WINDOW_RUNS="" KEEP_WINDOW_JOBS=""
+    local START="${START_TIME:-18:00}" END="${END_TIME:-06:00}" CLOCK DAY CURRENT WINDOW_START
+    local PROTECTED_WINDOW_JOB KEEP_WINDOW_RUNS="" KEEP_WINDOW_JOBS=""
 
-    # Zero-day retention can otherwise forget attempts on restart or at midnight.
-    # Protect the active window's attempts and their parent runs until it closes.
+    # Protect active-window successes, attempts for services with a positive limit,
+    # and their parent runs from zero-day retention until the window closes.
     if [ "$KEEP_DAYS" -eq 0 ] || [ "$MANUAL_DAYS" -eq 0 ]; then
-        CURRENT=$(date +%H:%M)
+        CLOCK=$(date '+%F %H:%M') || return 1
+        read -r DAY CURRENT <<< "$CLOCK"
         if check_time_range "$START" "$END" "$CURRENT" >/dev/null; then
-            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT")
+            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT" "$DAY") || return 1
+            PROTECTED_WINDOW_JOB="jobs.start_time >= '$WINDOW_START'
+                AND (jobs.status='COMPLETED' OR (jobs.status<>'WAITING'
+                    AND EXISTS (SELECT 1 FROM services s WHERE s.id=jobs.service_id AND s.max_attempts_per_window>0)))"
             KEEP_WINDOW_RUNS="AND NOT EXISTS (
-                SELECT 1 FROM jobs j JOIN services s ON s.id=j.service_id
-                WHERE j.run_id=runs.id AND j.status<>'WAITING' AND j.start_time >= '$WINDOW_START'
-                  AND s.max_attempts_per_window>0
+                SELECT 1 FROM jobs WHERE jobs.run_id=runs.id AND $PROTECTED_WINDOW_JOB
             )"
-            KEEP_WINDOW_JOBS="AND NOT (status<>'WAITING' AND start_time >= '$WINDOW_START'
-                AND EXISTS (SELECT 1 FROM services s WHERE s.id=jobs.service_id AND s.max_attempts_per_window>0))"
+            KEEP_WINDOW_JOBS="AND NOT ($PROTECTED_WINDOW_JOB)"
         fi
     fi
 

@@ -66,4 +66,106 @@ TOTAL_KEPT_AFTER=$($DB_QUERY "SELECT COUNT(*) FROM runs;")
 assert_eq "second sweep is idempotent" "$TOTAL_KEPT" "$TOTAL_KEPT_AFTER"
 
 cleanup_test_db "$TEST_DB"
+
+echo "=== Test: zero retention keeps successes until the working window closes ==="
+
+# Use the morning half of an overnight window, with the same local clock
+# for date and SQLite. The scheduler and its logs stay inside the sandbox.
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 2))"
+export TZ START_TIME=18:00 END_TIME=06:00 CHECK_INTERVAL=1 MAX_CONCURRENT_JOBS=1
+export RESOURCE_THRESHOLD=100 IOWAIT_THRESHOLD=100 SWAP_THRESHOLD=100 INODE_THRESHOLD=100
+export JOB_TIMEOUT_SEC=30 JOB_IDLE_TIMEOUT=0 KILL_GRACE_SEC=1
+export MANUAL_JOB_RETENTION_DAYS=0 RUN_RETENTION_DAYS=0 RUN_RETENTION_MIN=0
+pin_resource_readings
+
+TEST_DB=$(setup_test_db) || exit 1
+export DB_PATH="$TEST_DB"
+SCHED_LOG="$TMPDIR/retention-window.log"
+SCHED_PID=""
+export JOB_EXECUTABLE="$TMPDIR/retention-workload.sh"
+DISPATCH_LOG="$TMPDIR/retention-dispatch.log"
+RELEASE_FILE="$TMPDIR/retention-release"
+cat >"$JOB_EXECUTABLE" <<'WORKLOAD'
+#!/bin/bash
+printf '%s\n' "$1" >> "$TMPDIR/retention-dispatch.log" || exit 1
+while [ ! -f "$TMPDIR/retention-release" ]; do
+    sleep 0.1
+done
+WORKLOAD
+chmod u+x "$JOB_EXECUTABLE" || exit 1
+
+stop_scheduler() {
+    if [ -n "$SCHED_PID" ]; then
+        kill -TERM "$SCHED_PID" 2>/dev/null
+        wait "$SCHED_PID"
+        local result=$?
+        SCHED_PID=""
+        return "$result"
+    fi
+}
+
+trap 'stop_scheduler; cleanup_test_db "$TEST_DB"' EXIT
+
+start_scheduler() {
+    timeout --preserve-status --kill-after=5s 45s "$SCHEDULER" >"$SCHED_LOG" 2>&1 &
+    SCHED_PID=$!
+}
+
+wait_for_log() {
+    local log_file="$1" pattern="$2" deadline=$((SECONDS + 25))
+    while [ "$SECONDS" -lt "$deadline" ] && kill -0 "$SCHED_PID" 2>/dev/null; do
+        [ -f "$log_file" ] && grep -qE "$pattern" "$log_file" && return 0
+        sleep 0.1
+    done
+    tail -30 "$SCHED_LOG"
+    return 1
+}
+
+# If cleanup loses either success, that service outranks the untried one.
+"$DB_QUERY" "INSERT INTO services (container_name, priority, is_active, max_attempts_per_window)
+VALUES ('manual-success', 20, 1, 0), ('auto-success', 10, 1, 0), ('untried', 0, 1, 0);
+INSERT INTO runs (started_at, ended_at, status, triggered_by, total_services, completed_count)
+VALUES (datetime('now','localtime','-1 minute'), datetime('now','localtime','-30 seconds'), 'COMPLETED', 'auto', 1, 1);
+INSERT INTO jobs (service_id, run_id, status, start_time, end_time) VALUES
+    (1, NULL, 'COMPLETED', datetime('now','localtime','-1 minute'), datetime('now','localtime','-30 seconds')),
+    (2, 1,    'COMPLETED', datetime('now','localtime','-1 minute'), datetime('now','localtime','-30 seconds'));" || exit 1
+
+start_scheduler
+wait_for_log "$DISPATCH_LOG" '.' || exit 1
+assert_eq "only the untried service starts after the first cleanup" untried "$(cat "$DISPATCH_LOG")"
+
+STATUS_OUTPUT=$("$SCHEDULER" --status)
+assert_eq "status succeeds after in-window cleanup" 0 "$?"
+assert_eq "status shows 2/3 succeeded while the untried job is running" 1 \
+    "$(grep -c '^Window progress: 2/3 succeeded ' <<< "$STATUS_OUTPUT")"
+assert_eq "original manual success is kept" 1 \
+    "$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE id=1 AND service_id=1 AND run_id IS NULL AND status='COMPLETED';")"
+assert_eq "original automatic success is kept" 1 \
+    "$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE id=2 AND service_id=2 AND run_id=1 AND status='COMPLETED';")"
+assert_eq "original completed automatic cycle is kept" 1 \
+    "$("$DB_QUERY" "SELECT COUNT(*) FROM runs WHERE id=1 AND triggered_by='auto' AND status='COMPLETED';")"
+
+touch "$RELEASE_FILE" || exit 1
+wait_for_log "$SCHED_LOG" 'All active services completed for this window session .*Waiting for next window'
+assert_eq "scheduler waits for the next window after completion" 0 "$?"
+assert_eq "the only new job is the successful automatic job for the untried service" 'untried|COMPLETED|auto' \
+    "$("$DB_QUERY" "SELECT s.container_name, j.status, r.triggered_by FROM jobs j
+        JOIN services s ON s.id=j.service_id LEFT JOIN runs r ON r.id=j.run_id
+        WHERE j.id>2 ORDER BY j.id;")"
+assert_eq "the executable ran only once, for the untried service" untried "$(cat "$DISPATCH_LOG")"
+stop_scheduler
+assert_eq "in-window scheduler stops cleanly" 0 "$?"
+
+# Keep the same database and clock, but make the current time inactive.
+export START_TIME=06:00 END_TIME=18:00
+start_scheduler
+wait_for_log "$SCHED_LOG" 'Outside working hours'
+assert_eq "restarted scheduler checks outside the working window" 0 "$?"
+assert_eq "zero retention now deletes both original completed jobs" 0 \
+    "$("$DB_QUERY" 'SELECT COUNT(*) FROM jobs WHERE id IN (1, 2);')"
+assert_eq "zero retention now deletes the completed automatic cycle" 0 \
+    "$("$DB_QUERY" 'SELECT COUNT(*) FROM runs WHERE id=1;')"
+stop_scheduler
+assert_eq "out-of-window scheduler stops cleanly" 0 "$?"
+
 print_test_summary

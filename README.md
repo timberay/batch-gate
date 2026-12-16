@@ -429,6 +429,11 @@ with code 1 before it writes anything:
 If the working window ends while resource measurements are in progress, the
 scheduler skips that automatic start and closes the cycle as described above.
 
+The scheduler keeps successful jobs that started in the current window and any
+cycle records they reference until the window ends, even when history retention
+is set to zero. This includes manual and scheduled jobs. Normal retention rules
+apply to records from finished windows.
+
 If your existing `.env` has a positive `JOB_IDLE_TIMEOUT` such as `3600` from an older `.env.example`, that value still applies, so to disable idle termination, set `JOB_IDLE_TIMEOUT=0` in `.env` and restart the scheduler.
 
 ```bash
