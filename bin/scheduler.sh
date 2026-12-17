@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # bin/scheduler.sh
-# Resource-Aware Orchestrator Main Script
+# Batch Gate Main Script
 
 # Handle arguments before checking settings or creating any runtime files.
 case "$#:${1-}" in
@@ -95,6 +95,7 @@ mkdir -p "$LOG_DIR"
 # Check the result too: a default ACL can override umask.
 require_trusted "$LOG_DIR/" || exit 1
 SCHEDULER_LOG_DIR="$LOG_DIR/scheduler"
+# Keeps the former product name so that logs written before the rename are still recognized.
 SCHEDULER_LOG_MARKER='# Resource-Aware Orchestrator scheduler log'
 
 # Function to check if current time is within range
@@ -1145,7 +1146,7 @@ COMMIT;") || JOB_ID=""
 
     acquire_scheduler_lock "Start"
 
-    log "Resource-Aware Orchestrator Started."
+    log "Batch Gate Started."
     MISSING_TOOLS=$(check_monitor_deps 2>&1) || log "$MISSING_TOOLS"
 
     # Automatic Log Cleanup moved to loop

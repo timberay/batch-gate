@@ -1,5 +1,5 @@
 -- sql/init_db.sql
--- Resource-Aware Orchestrator Schema
+-- Batch Gate Schema
 
 -- Services Table
 CREATE TABLE IF NOT EXISTS services (

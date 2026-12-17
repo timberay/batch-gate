@@ -1,4 +1,4 @@
-# Resource-Aware Orchestrator
+# Batch Gate
 
 A Bash-based batch scheduler for Linux. It starts automatic jobs during configured working windows when resource limits and execution slots allow. Operators can also start individual services manually.
 
@@ -45,7 +45,7 @@ A Bash-based batch scheduler for Linux. It starts automatic jobs during configur
 ## Project Structure
 
 ```text
-resource-aware-orchestrator/
+batch-gate/
 ├── bin/
 │   ├── scheduler.sh    # The main brain and command center
 │   ├── monitor.sh      # The body check tool (10 resource metrics)
@@ -188,18 +188,18 @@ Invalid options and argument combinations exit with an error before startup.
 
 ### Run as a User Service
 
-To keep the scheduler running, create `~/.config/systemd/user/resource-aware-orchestrator.service`
+To keep the scheduler running, create `~/.config/systemd/user/batch-gate.service`
 for the account that owns the installation. Replace the example paths with that
 account's actual project path.
 
 ```ini
 [Unit]
-Description=Resource-Aware Orchestrator
+Description=Batch Gate
 
 [Service]
 Type=simple
-WorkingDirectory=/home/batch/resource-aware-orchestrator
-ExecStart=/home/batch/resource-aware-orchestrator/bin/scheduler.sh
+WorkingDirectory=/home/batch/batch-gate
+ExecStart=/home/batch/batch-gate/bin/scheduler.sh
 Restart=on-failure
 KillMode=mixed
 TimeoutStopSec=120
@@ -214,9 +214,9 @@ records their results. Manual `--service` commands run independently.
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now resource-aware-orchestrator.service
-systemctl --user status resource-aware-orchestrator.service
-journalctl --user -u resource-aware-orchestrator.service
+systemctl --user enable --now batch-gate.service
+systemctl --user status batch-gate.service
+journalctl --user -u batch-gate.service
 ```
 
 For the user service to run without an active login, enable lingering for that
@@ -224,20 +224,20 @@ account if needed, for example `loginctl enable-linger batch`. To stop the servi
 run:
 
 ```bash
-systemctl --user stop resource-aware-orchestrator.service
+systemctl --user stop batch-gate.service
 ```
 
 After changing `.env`, restart the service to apply the settings:
 
 ```bash
-systemctl --user restart resource-aware-orchestrator.service
+systemctl --user restart batch-gate.service
 ```
 
 Wait for the command to finish, then inspect the status and scheduler log.
 
 ```bash
 ./bin/scheduler.sh --status
-journalctl --user -u resource-aware-orchestrator.service
+journalctl --user -u batch-gate.service
 ```
 
 ### File Permissions

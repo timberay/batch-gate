@@ -1,6 +1,6 @@
 #!/bin/bash
 # tests/test_helper.sh
-# Common test helpers and assertion framework for Resource-Aware Orchestrator
+# Common test helpers and assertion framework for Batch Gate
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"

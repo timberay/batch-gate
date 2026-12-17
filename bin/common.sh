@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # bin/common.sh
-# Common environment and helper functions for Resource-Aware Orchestrator
+# Common environment and helper functions for Batch Gate
 
 # Returns non-zero, without creating or changing anything, if the installation
 # or its settings cannot be trusted. Every script that sources this file must
