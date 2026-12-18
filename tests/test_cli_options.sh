@@ -2,8 +2,10 @@
 # shellcheck source=tests/test_helper.sh
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ
 DB_PATH=$(setup_test_db) || exit 1
-export DB_PATH LOG_DIR="$TMPDIR/missing-logs" START_TIME=00:00 END_TIME=00:00
+export DB_PATH LOG_DIR="$TMPDIR/missing-logs" START_TIME=18:00 END_TIME=06:00
 export CLI_DB_TOUCHED="$TMPDIR/database-accessed"
 sqlite3 -bail "$DB_PATH" "INSERT INTO services (container_name) VALUES ('svc-test');
     INSERT INTO jobs (service_id, status) VALUES (1, 'COMPLETED');" || exit 1

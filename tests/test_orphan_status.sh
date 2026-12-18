@@ -8,6 +8,9 @@ source "$PROJECT_ROOT/tests/test_helper.sh"
 
 DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
 
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ START_TIME=18:00 END_TIME=06:00
+
 # Setup isolated test DB
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
@@ -150,9 +153,9 @@ INSERT INTO jobs (id, service_id, status, pid, pid_starttime, start_time) VALUES
     (-6, 1, 'ORPHANED', NULL, NULL, datetime('now','localtime')),
     (1234567890123456, 1, 'ORPHANED', $VICTIM1, $START1, datetime('now','localtime','-3 hours'));"
 
-# An empty window (start = end) keeps the main loop from starting jobs.
+# The configured local noon is outside the working window.
 OUT="$TMPDIR/damaged.log"
-START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 JOB_TIMEOUT_SEC=3600 KILL_GRACE_SEC=0 \
+CHECK_INTERVAL=1 JOB_TIMEOUT_SEC=3600 KILL_GRACE_SEC=0 \
     "$PROJECT_ROOT/bin/scheduler.sh" > "$OUT" 2>&1 &
 SCHED_PID=$!
 # Three iterations show whether an expired row is reported again.
@@ -183,7 +186,7 @@ assert_eq "no raw value of a damaged row is logged" "0" "$(grep -cE 'forged|9999
 RENAMED="$PROJECT_ROOT/data/renamed.db"
 sqlite3 -bail "$RENAMED" < "$PROJECT_ROOT/sql/init_db.sql" || exit 1
 sqlite3 "$RENAMED" "ALTER TABLE services RENAME COLUMN container_name TO name;" || exit 1
-(DB_PATH="$RENAMED" START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1 exec "$PROJECT_ROOT/bin/scheduler.sh") > "$OUT" 2>&1 &
+(DB_PATH="$RENAMED" CHECK_INTERVAL=1 exec "$PROJECT_ROOT/bin/scheduler.sh") > "$OUT" 2>&1 &
 SCHED_PID=$!
 for ((i = 0; i < 30; i++)); do
     grep -q 'Outside working hours' "$OUT" && break

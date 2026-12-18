@@ -3,6 +3,8 @@
 # shellcheck source=tests/test_helper.sh
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ
 DB_PATH=$(setup_test_db) || exit 1
 export DB_PATH JOB_EXECUTABLE="$TMPDIR/workload" JOB_TIMEOUT_SEC=1 CHECK_INTERVAL=1 LOG_RETENTION_DAYS=2
 
@@ -95,9 +97,8 @@ exec {held_fd}< "$job_dir/job_9002.log" || exit 1
 flock -x "$held_fd" || exit 1
 
 "$DB_QUERY" "UPDATE services SET is_active=(container_name LIKE 'auto-%');" || exit 1
-# Pick a time zone with a current local hour well inside the scheduling window.
-printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
-export TZ START_TIME=08:00 END_TIME=17:00
+# Use a scheduling window that includes the configured local noon.
+export START_TIME=08:00 END_TIME=17:00
 pin_resource_readings
 (
     exec {held_fd}<&-
@@ -146,7 +147,7 @@ done
 exec "$TEST_REAL_RM" "$@"
 REMOVE
 chmod u+x "$TMPDIR/failing-bin/rm" || exit 1
-START_TIME=00:00 END_TIME=00:00 TEST_REMOVE_PATH="$failed_removal" TEST_REAL_RM="$real_rm" \
+START_TIME=18:00 END_TIME=06:00 TEST_REMOVE_PATH="$failed_removal" TEST_REAL_RM="$real_rm" \
     PATH="$TMPDIR/failing-bin:$PATH" "$SCHEDULER" > "$TMPDIR/deletion-failure.out" 2>&1 &
 scheduler_pid=$!
 deadline=$((SECONDS + 15))

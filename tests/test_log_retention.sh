@@ -4,14 +4,13 @@
 # shellcheck source=tests/test_helper.sh
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
 
-DB_PATH=$(setup_test_db) || exit 1
-export DB_PATH
-export START_TIME=00:00 END_TIME=00:00 CHECK_INTERVAL=1
-export LOG_RETENTION_DAYS=2 RUN_RETENTION_MIN=0 RUN_RETENTION_DAYS=1
-
 # Keep the test away from midnight while it exercises today's filename.
 printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
 export TZ
+DB_PATH=$(setup_test_db) || exit 1
+export DB_PATH
+export START_TIME=18:00 END_TIME=06:00 CHECK_INTERVAL=1
+export LOG_RETENTION_DAYS=2 RUN_RETENTION_MIN=0 RUN_RETENTION_DAYS=1
 
 # shellcheck source=bin/scheduler.sh
 source "$SCHEDULER" --no-run || exit 1
