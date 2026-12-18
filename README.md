@@ -325,7 +325,14 @@ earlier cycles in the same window count. For example, when the final service is
 retrying, progress can still read `69/70 succeeded`. Each row shows the service's
 running job or latest result in the window. Running jobs, failures, timeouts and
 unknown results appear first. The cycle header updates its job counts as jobs
-finish. Outside the window, the command shows the latest cycle history.
+finish. Outside the window, `Last window` counts successful active services
+since the start of the most recently completed working window, even if there
+is no run history. The table shows one row per active service, with its running
+job or latest result since that start time, including jobs started after the
+window closed. Successes from earlier attempts still count if a later attempt
+failed. Services with no running job or result since that start time show
+`NOT RUN`. Waiting reasons are shown only during the working window. The cycle
+header continues to show the counts for the latest cycle.
 
 ```
 Run #1 [COMPLETED, trigger=auto] 2026-04-30 00:15:03 ~ 2026-04-30 01:45:03 | 3/3 done (C=2 F=1 T=0 O=0)

@@ -137,6 +137,15 @@ current_window_start_dt() {
     printf '%s %s:00\n' "$DAY" "$START"
 }
 
+# Resolve the start of the most recently completed working window.
+last_window_start_dt() {
+    local START="$1" END="$2" CURRENT="${3:-$(date +%H:%M)}" DAY="${4:-$(date +%F)}"
+    if [[ "$START" > "$END" || "$CURRENT" < "$END" ]]; then
+        DAY=$(date -u -d "$DAY -1 day" +%F) || return 1
+    fi
+    printf '%s %s:00\n' "$DAY" "$START"
+}
+
 # The optional clock snapshot uses the same format as the date call below.
 window_wait_limit() {
     local START="$1" END="$2" WINDOW_START="$3" STEP="$4" CLOCK="${5-}"
@@ -827,33 +836,22 @@ if [[ "${1-}" != "--no-run" ]]; then
         START=${START_TIME:-18:00}
         END=${END_TIME:-06:00}
         CURRENT_TIME=$(date +%H:%M)
-        WINDOW_START=""
         if check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
+            IN_WINDOW=true
             WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME")
             MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
             ATTEMPT_LIMIT=$(attempt_limit_column_sql) || exit 1
-            # The total, successful services and detail rows use one snapshot.
-            # Keep success independent of the most recent attempt.
-            QUERY="WITH active_services AS (
-                SELECT s.id,
-                       replace(replace(replace(s.container_name, '|', '?'), char(10), ' '), char(13), ' ') AS name,
+            UNSTARTED_STATUS='WAITING'
+            ADMISSION_COLUMNS=",
                        $VALID_SERVICE AS valid,
-                       EXISTS (SELECT 1 FROM jobs
-                               WHERE service_id=s.id AND status='COMPLETED' AND start_time >= '$WINDOW_START') AS succeeded,
                        $ATTEMPT_LIMIT AS attempt_limit,
-                       $(attempt_limit_reached_sql "'$WINDOW_START'" "$ATTEMPT_LIMIT") AS attempt_limit_reached,
-                       (SELECT id FROM jobs
-                        WHERE service_id=s.id AND (status='RUNNING' OR start_time >= '$WINDOW_START')
-                        ORDER BY (status='RUNNING') DESC, start_time DESC, id DESC LIMIT 1) AS latest_job
-                FROM services s WHERE s.is_active=1
-            ), admission AS (
+                       $(attempt_limit_reached_sql "'$WINDOW_START'" "$ATTEMPT_LIMIT") AS attempt_limit_reached"
+            ADMISSION_JOIN="CROSS JOIN (
                 SELECT COUNT(*) AS running_count,
                        (SELECT id FROM runs WHERE status='RUNNING' ORDER BY id DESC LIMIT 1) AS open_run
                 FROM jobs WHERE status='RUNNING'
-            )
-            SELECT SUM(s.succeeded) OVER (), COUNT(*) OVER (), s.name,
-                   COALESCE(j.status, 'WAITING'), COALESCE(j.process_state, '-'), j.start_time, j.duration,
-                   CASE
+            ) a"
+            STATUS_REASON="CASE
                        WHEN j.status='RUNNING' THEN ''
                        WHEN NOT s.valid THEN 'Invalid service name or id'
                        WHEN s.succeeded THEN CASE WHEN j.status<>'COMPLETED' THEN 'Already succeeded in this window' END
@@ -863,22 +861,38 @@ if [[ "${1-}" != "--no-run" ]]; then
                        WHEN a.running_count >= $MAX_CONCURRENT
                            THEN 'Concurrency cap reached (' || a.running_count || '/$MAX_CONCURRENT)'
                        ELSE 'Waiting for next scheduler check'
-                   END,
+                   END"
+        else
+            IN_WINDOW=false
+            WINDOW_START=$(last_window_start_dt "$START" "$END" "$CURRENT_TIME") || exit 1
+            UNSTARTED_STATUS='NOT RUN'
+            ADMISSION_COLUMNS=""
+            ADMISSION_JOIN=""
+            STATUS_REASON="''"
+        fi
+
+        # The total, successful services and detail rows use one snapshot.
+        # Keep success independent of the most recent attempt.
+        QUERY="WITH active_services AS (
+                SELECT s.id,
+                       replace(replace(replace(s.container_name, '|', '?'), char(10), ' '), char(13), ' ') AS name,
+                       EXISTS (SELECT 1 FROM jobs
+                               WHERE service_id=s.id AND status='COMPLETED' AND start_time >= '$WINDOW_START') AS succeeded,
+                       (SELECT id FROM jobs
+                        WHERE service_id=s.id AND (status='RUNNING' OR start_time >= '$WINDOW_START')
+                        ORDER BY (status='RUNNING') DESC, start_time DESC, id DESC LIMIT 1) AS latest_job$ADMISSION_COLUMNS
+                FROM services s WHERE s.is_active=1
+            )
+            SELECT SUM(s.succeeded) OVER (), COUNT(*) OVER (), s.name,
+                   COALESCE(j.status, '$UNSTARTED_STATUS'), COALESCE(j.process_state, '-'), j.start_time, j.duration,
+                   $STATUS_REASON,
                    replace(replace(j.message, char(10), ' '), char(13), ' ')
-            FROM active_services s LEFT JOIN jobs j ON j.id=s.latest_job CROSS JOIN admission a
+            FROM active_services s LEFT JOIN jobs j ON j.id=s.latest_job $ADMISSION_JOIN
             ORDER BY CASE j.status
                          WHEN 'RUNNING' THEN 0
                          WHEN 'FAILED' THEN 1 WHEN 'TIMEOUT' THEN 1 WHEN 'ORPHANED' THEN 1
                          WHEN 'COMPLETED' THEN 3 ELSE 2 END,
                      j.start_time DESC, s.name, s.id;"
-        else
-            QUERY="WITH latest_run AS (SELECT MAX(id) AS id FROM runs)
-                   SELECT '', '', s.container_name, j.status, COALESCE(j.process_state, '-'), j.start_time, j.duration, '', j.message
-                   FROM services s CROSS JOIN latest_run r
-                   LEFT JOIN jobs j ON s.id=j.service_id AND (r.id IS NULL OR j.run_id=r.id)
-                   ORDER BY j.start_time DESC
-                   LIMIT CASE WHEN (SELECT id FROM latest_run) IS NULL THEN 50 ELSE 100 END;"
-        fi
 
         # Keep the run summary, progress and table on the same read snapshot.
         STATUS_SNAPSHOT=$("$DB_QUERY" "BEGIN; $RUN_QUERY $QUERY COMMIT;") || exit 1
@@ -893,11 +907,12 @@ if [[ "${1-}" != "--no-run" ]]; then
                 "$RID" "$RST" "$RTR" "${RSTART:--}" "${REND:--}" "$DONE" "${RTOT:-?}" "$RC" "$RF" "$RT" "$RO"
         fi
 
-        if [ -n "$WINDOW_START" ]; then
-            IFS='|' read -r WINDOW_SUCCEEDED WINDOW_TOTAL _ <<< "$STATUS_ROWS"
+        IFS='|' read -r WINDOW_SUCCEEDED WINDOW_TOTAL _ <<< "$STATUS_ROWS"
+        if [ "$IN_WINDOW" = true ]; then
             printf 'Window progress: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
             printf 'For resource measurements and limits, see the scheduler logs in %s.\n' "$SCHEDULER_LOG_DIR"
         else
+            printf 'Last window: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
             printf 'Outside working hours (%s to %s). Waiting for next window.\n' "$START" "$END"
         fi
 
@@ -917,7 +932,7 @@ if [[ "${1-}" != "--no-run" ]]; then
         done <<< "$STATUS_ROWS"
         echo "-------------------------------------------------------------------------------------------------------------"
 
-        if [ -z "$WINDOW_START" ]; then
+        if [ "$IN_WINDOW" = false ]; then
             if [ -n "$RID" ]; then
                 echo "Total Services: $TOTAL | Run #$RID done: $DONE/$RTOT"
             else

@@ -72,6 +72,7 @@ TESTS=(
     sigterm_mid_window
     smoke_e2e
     status_output
+    status_outside_window
     status_partial_aborted
     status_runs
     status_window_progress

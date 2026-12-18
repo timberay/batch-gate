@@ -106,12 +106,20 @@ assert_eq "INSERT with status=TIMEOUT succeeds" "0" "$TIMEOUT_OK"
 echo ""
 echo "--- Test 6: --status output ---"
 
-OUTPUT=$($PROJECT_ROOT/bin/scheduler.sh --status 2>/dev/null)
-if echo "$OUTPUT" | grep -q "ORPHANED"; then
+# A service without a running job has a recent orphaned manual result.
+# The latest automatic cycle belongs to a different service.
+"$DB_QUERY" "INSERT INTO runs (started_at, ended_at, status, total_services, completed_count)
+    VALUES (datetime('now','localtime','-2 hours'), datetime('now','localtime','-1 hour'), 'COMPLETED', 1, 1);
+INSERT INTO jobs (service_id, run_id, status, start_time)
+    VALUES ($SVC_ID, 1, 'COMPLETED', datetime('now','localtime','-2 hours')),
+           ($SVC2_ID, NULL, 'ORPHANED', datetime('now','localtime','-1 hour'));" || exit 1
+OUTPUT=$($PROJECT_ROOT/bin/scheduler.sh --status 2>/dev/null) || exit 1
+if echo "$OUTPUT" | grep -qE '^orphan-svc-2 +\| ORPHANED +\|'; then
     echo "[Pass] --status output contains ORPHANED"
     PASS=$((PASS + 1))
 else
     echo "[Fail] --status output does not show ORPHANED"
+    echo "$OUTPUT"
     FAIL=$((FAIL + 1))
 fi
 

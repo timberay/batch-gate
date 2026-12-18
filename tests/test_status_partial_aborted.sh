@@ -13,7 +13,7 @@
 #   3. ABORTED-by-init — operator ran --init while jobs were RUNNING; jobs
 #                 ORPHANED with 'Aborted by --init'.
 #   4. mixed PARTIAL — only some services got a row in the run; services
-#                 with no row at all must appear as WAITING in the table.
+#                 with no row at all must appear as NOT RUN in the table.
 
 source "$(dirname "$0")/test_helper.sh"
 
@@ -226,7 +226,7 @@ cleanup_test_db "$TEST_DB"
 # Sub-case 4: mixed PARTIAL — only some services got a job row
 # ---------------------------------------------------------------------------
 echo ""
-echo "--- Sub-case 4: PARTIAL with un-dispatched service → WAITING row ---"
+echo "--- Sub-case 4: PARTIAL with un-dispatched service → NOT RUN row ---"
 
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
@@ -268,10 +268,9 @@ assert_grep "mixed PARTIAL: svc-mixed-a row COMPLETED" \
     "svc-mixed-a +\| COMPLETED" "$OUTPUT"
 assert_grep "mixed PARTIAL: svc-mixed-b row ORPHANED" \
     "svc-mixed-b +\| ORPHANED" "$OUTPUT"
-# The un-dispatched service must appear (LEFT JOIN preserves it) and render
-# as WAITING via the `${status:-WAITING}` fallback in the table printf.
-assert_grep "mixed PARTIAL: un-dispatched service shows WAITING" \
-    "svc-mixed-undispatched +\| WAITING" "$OUTPUT"
+# The un-dispatched service must appear as NOT RUN outside the window.
+assert_grep "mixed PARTIAL: un-dispatched service shows NOT RUN" \
+    "svc-mixed-undispatched +\| NOT RUN" "$OUTPUT"
 
 cleanup_test_db "$TEST_DB"
 
