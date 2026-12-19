@@ -14,6 +14,8 @@ set -u
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 source "$SCRIPT_DIR/test_helper.sh"
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ
 pin_resource_readings
 
 PASS=0
@@ -95,8 +97,12 @@ SMOKE_DB=$(setup_test_db) || exit 1
 export DB_PATH="$SMOKE_DB"
 "$PROJECT_ROOT/bin/db_query.sh" "INSERT INTO services (container_name) VALUES ('slow-a'),('slow-b'),('slow-c');" >/dev/null
 
-# Tight window: starts now, ends in ~20s, so the main loop will exit window
-# while at least 2 services are still pending (MAX_CONCURRENT_JOBS=1, sleep 30).
+# Wait for the next minute if fewer than 20 seconds remain in this minute.
+# The tight window then allows the main loop to exit with pending services.
+NOW_SEC=$((10#$(date +%S)))
+if (( NOW_SEC > 40 )); then
+    sleep "$((60 - NOW_SEC))"
+fi
 NOW_HM=$(date +%H:%M)
 END_HM=$(date -d "+1 minute" +%H:%M)
 WINDOW_DEADLINE_S=$(date -d "$END_HM" +%s)

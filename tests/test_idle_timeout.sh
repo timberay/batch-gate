@@ -5,6 +5,8 @@
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$PROJECT_ROOT/tests/test_helper.sh"
+printf -v TZ 'UTC%+d' "$((10#$(date -u +%H) - 12))"
+export TZ
 pin_resource_readings
 BIN_DIR="$PROJECT_ROOT/bin"
 
