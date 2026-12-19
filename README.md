@@ -334,6 +334,10 @@ failed. Services with no running job or result since that start time show
 `NOT RUN`. Waiting reasons are shown only during the working window. The cycle
 header continues to show the counts for the latest cycle.
 
+`Last scheduler check` shows only the local time of the last recorded scheduler
+check, both during and outside the working window. If there is no record, it
+shows `Last scheduler check: none recorded`.
+
 ```
 Run #1 [COMPLETED, trigger=auto] 2026-04-30 00:15:03 ~ 2026-04-30 01:45:03 | 3/3 done (C=2 F=1 T=0 O=0)
 ```

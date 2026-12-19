@@ -838,6 +838,7 @@ if [[ "${1-}" != "--no-run" ]]; then
         CURRENT_TIME=$(date +%H:%M)
         if check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
             IN_WINDOW=true
+            WINDOW_SUMMARY='Window progress'
             WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME")
             MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
             ATTEMPT_LIMIT=$(attempt_limit_column_sql) || exit 1
@@ -864,6 +865,7 @@ if [[ "${1-}" != "--no-run" ]]; then
                    END"
         else
             IN_WINDOW=false
+            WINDOW_SUMMARY='Last window'
             WINDOW_START=$(last_window_start_dt "$START" "$END" "$CURRENT_TIME") || exit 1
             UNSTARTED_STATUS='NOT RUN'
             ADMISSION_COLUMNS=""
@@ -896,6 +898,12 @@ if [[ "${1-}" != "--no-run" ]]; then
 
         # Keep the run summary, progress and table on the same read snapshot.
         STATUS_SNAPSHOT=$("$DB_QUERY" "BEGIN; $RUN_QUERY $QUERY COMMIT;") || exit 1
+        HAS_HEARTBEAT=$("$DB_QUERY" "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='heartbeat');") || exit 1
+        case "$HAS_HEARTBEAT" in
+            1) LAST_CHECK=$("$DB_QUERY" "SELECT COALESCE((SELECT last_pulse FROM heartbeat WHERE id=1), 'none recorded');") || exit 1 ;;
+            0) LAST_CHECK='none recorded' ;;
+            *) exit 1 ;;
+        esac
         RUN_LINE=${STATUS_SNAPSHOT%%$'\n'*}
         IFS='|' read -r RID RST RTR RSTART REND RC RF RT RO RTOT TOTAL <<< "$RUN_LINE"
         STATUS_ROWS=${STATUS_SNAPSHOT#"$RUN_LINE"}
@@ -908,11 +916,11 @@ if [[ "${1-}" != "--no-run" ]]; then
         fi
 
         IFS='|' read -r WINDOW_SUCCEEDED WINDOW_TOTAL _ <<< "$STATUS_ROWS"
+        printf '%s: %s/%s succeeded (since %s)\n' "$WINDOW_SUMMARY" "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
+        printf 'Last scheduler check: %s\n' "$LAST_CHECK"
         if [ "$IN_WINDOW" = true ]; then
-            printf 'Window progress: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
             printf 'For resource measurements and limits, see the scheduler logs in %s.\n' "$SCHEDULER_LOG_DIR"
         else
-            printf 'Last window: %s/%s succeeded (since %s)\n' "${WINDOW_SUCCEEDED:-0}" "${WINDOW_TOTAL:-0}" "$WINDOW_START"
             printf 'Outside working hours (%s to %s). Waiting for next window.\n' "$START" "$END"
         fi
 
