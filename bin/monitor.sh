@@ -124,12 +124,12 @@ get_mem_usage() {
 }
 
 # Disk Usage of a given path via 'df'
-# If path is not provided, returns the MAXIMUM percentage across all local real disks
+# If path is not provided, returns the MAXIMUM percentage across local /dev/ filesystems excluding squashfs
 get_disk_usage() {
     local TARGET_PATH=${1:-"all"}
     local PERCENT
     if [ "$TARGET_PATH" = "all" ]; then
-        PERCENT=$(df -hl 2>/dev/null | grep '^/dev/' | awk '{print $5}' | sed 's/%//' | sort -rn | head -1)
+        PERCENT=$(df -hl -x squashfs 2>/dev/null | grep '^/dev/' | awk '{print $5}' | sed 's/%//' | sort -rn | head -1)
         # Fallback to root if grep fails
         [ -z "$PERCENT" ] && PERCENT=$(df -hP / 2>/dev/null | tail -1 | awk '{print $5}' | sed 's/%//')
     else
@@ -274,13 +274,13 @@ get_swap_usage() {
 }
 
 # Disk Inode Usage via 'df -i'
-# If path is not provided, returns the MAXIMUM percentage across all local real disks
+# If path is not provided, returns the MAXIMUM percentage across local /dev/ filesystems excluding squashfs
 get_inode_usage() {
     local TARGET_PATH=${1:-"all"}
     local PERCENT
     if [ "$TARGET_PATH" = "all" ]; then
-        # Check all local real filesystems (starting with /dev/)
-        PERCENT=$(df -il 2>/dev/null | grep '^/dev/' | awk '{print $5}' | sed 's/%//' | sort -rn | head -1)
+        # Check all local real filesystems (starting with /dev/), excluding squashfs
+        PERCENT=$(df -il -x squashfs 2>/dev/null | grep '^/dev/' | awk '{print $5}' | sed 's/%//' | sort -rn | head -1)
         # Fallback to root if grep fails
         [ -z "$PERCENT" ] && PERCENT=$(df -iP / 2>/dev/null | tail -1 | awk '{print $5}' | sed 's/%//')
     else
@@ -439,6 +439,7 @@ LAST_BYPASS_REASON=""
 
 # Evaluate if any resource usage exceeds thresholds
 # Args: cpu mem disk diskio net proc load iowait swap inode threshold
+# Disk usage uses DISK_THRESHOLD if set, otherwise the shared threshold.
 # Return: 0 if all safe, 1 if any exceeds, 2 if any is not a number (the reading
 # failed). LAST_BYPASS_REASON then names the readings that failed.
 check_thresholds() {
@@ -457,7 +458,9 @@ check_thresholds() {
 
     if [ "$CPU" -gt "$LIMIT" ]; then REASONS+=("CPU ${CPU}%"); fi
     if [ "$MEM" -gt "$LIMIT" ]; then REASONS+=("Memory ${MEM}%"); fi
-    if [ "$DISK" -gt "$LIMIT" ]; then REASONS+=("Disk ${DISK}%"); fi
+    if [ "$DISK" -gt "${DISK_THRESHOLD:-$LIMIT}" ]; then
+        REASONS+=("Disk ${DISK}%${DISK_THRESHOLD:+ (Disk Limit: $DISK_THRESHOLD)}")
+    fi
     if [ "$DISKIO" -gt "$LIMIT" ]; then REASONS+=("Disk I/O ${DISKIO}%"); fi
     if [ "$NET" -gt "$LIMIT" ]; then REASONS+=("Network ${NET}%"); fi
     if [ "$PROC" -gt "$LIMIT" ]; then REASONS+=("Process Score ${PROC}"); fi

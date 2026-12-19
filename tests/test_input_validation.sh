@@ -97,6 +97,8 @@ assert_eq "unknown keys are not read" "EVIL=[unset] SWAP_THRESHOLD=[42]" \
     "$(load_env_file EVIL SWAP_THRESHOLD <<< $'EVIL=1\nSWAP_THRESHOLD=42' | paste -sd' ')"
 assert_eq "unknown keys are named once, even across child scripts" "1" \
     "$("$PROJECT_ROOT/bin/scheduler.sh" --status 2>&1 | grep -c 'EVIL')"
+assert_eq "DISK_THRESHOLD is read from .env" "DISK_THRESHOLD=[90]" \
+    "$(unset DISK_THRESHOLD; load_env_file DISK_THRESHOLD <<< 'DISK_THRESHOLD=90')"
 
 MARK="$TMPDIR/env_was_executed"
 for line in "LOG_DIR=\$(touch $MARK)" "LOG_DIR=\`touch $MARK\`" "LOG_DIR=\"\$(touch $MARK)\"" \
@@ -136,6 +138,8 @@ for key in RESOURCE_THRESHOLD IOWAIT_THRESHOLD SWAP_THRESHOLD INODE_THRESHOLD; d
     expect_setting "$key" accepted 0 100
     expect_setting "$key" refused 101 -1 070 70%
 done
+expect_setting DISK_THRESHOLD accepted 0 100 90
+expect_setting DISK_THRESHOLD refused 101 -1 abc 090
 for key in CHECK_INTERVAL JOB_TIMEOUT_SEC; do
     expect_setting "$key" accepted 1 999999999
     expect_setting "$key" refused 0 -1 010 0.5 1h 1000000000

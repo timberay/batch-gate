@@ -426,7 +426,7 @@ with code 1 before it writes anything:
 | `LOG_DIR` | Where the diary is kept | `logs` |
 | `START_TIME` | When work begins | `18:00` |
 | `END_TIME` | When work ends | `06:00` |
-| `RESOURCE_THRESHOLD` | How busy the computer can be (%) | `70` |
+| `RESOURCE_THRESHOLD` | How busy the computer can be (%). Disk usage uses `DISK_THRESHOLD` if set | `70` |
 | `CHECK_INTERVAL` | Longest wait between checks, and the wait before failed jobs are tried again (seconds). During a working window, the wait is capped at the time remaining until `END_TIME`. After starting a job, or when a running job ends, the helper checks again within about 10 seconds | `300` |
 | `MAX_CONCURRENT_JOBS` | Max number of jobs running at the same time (hard cap; 0 = start no new job, scheduled or `--service`) | `3` |
 | `JOB_EXECUTABLE` | Path to the executable that receives the service name | Unset (required for scheduled and manual runs) |
@@ -440,6 +440,7 @@ with code 1 before it writes anything:
 | `IOWAIT_THRESHOLD` | Max allowed I/O Wait (%) | `20` |
 | `SWAP_THRESHOLD` | Max allowed Swap usage (%) | `50` |
 | `INODE_THRESHOLD` | Max allowed Inode usage (%) | `90` |
+| `DISK_THRESHOLD` | Max allowed Disk usage (%) | `RESOURCE_THRESHOLD` |
 | `NET_INTERFACE` | Network interface to monitor | Physical interfaces, or the default-route interface if none are found |
 | `MAX_BANDWIDTH` | Link speed in bytes per second. `0` uses the detected speed or a 100 Mbps fallback | `0` |
 | `DISK_DEVICE` | Device to sample for disk I/O utilization | Detected from the root filesystem |

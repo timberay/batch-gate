@@ -21,6 +21,7 @@ TESTS=(
     db_stress
     dedup_by_run
     default_idle_timeout
+    disk_threshold
     dispatch_speed
     error_skip
     exec_redirect
