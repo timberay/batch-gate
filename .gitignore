@@ -17,9 +17,8 @@ tmp/
 .agent/
 .claude/
 
-# markdown files (keep only README.md)
-*.md
-!README.md
+# Local handover notes
+*.local.md
 
 # Ignore IDE and AI tool local state.
 .superpowers/
