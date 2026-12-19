@@ -742,7 +742,7 @@ run_indexing_task_with_log() {
     return "$RESULT"
 }
 
-# Kill an entire process tree: SIGTERM first, SIGKILL after grace period.
+# Kill an entire process tree: SIGTERM first, SIGKILL if any survive the grace period.
 # Args: PID [EXPECTED_STARTTIME]
 #
 # Refuses invalid/reserved PIDs (empty / non-numeric / <=1) — see comments
@@ -760,7 +760,7 @@ run_indexing_task_with_log() {
 kill_process_tree() {
     local ROOT_PID=$1
     local EXPECTED_STARTTIME=$2
-    if ! [[ "$ROOT_PID" =~ ^[0-9]+$ ]] || [ "$ROOT_PID" -le 1 ]; then
+    if ! [[ "$ROOT_PID" =~ ^[0-9]+$ ]] || ! [ "$ROOT_PID" -gt 1 ]; then
         echo "[Error] kill_process_tree: refusing invalid/reserved PID '$ROOT_PID'" >&2
         return 1
     fi
@@ -782,10 +782,23 @@ kill_process_tree() {
         kill -TERM "$PID" 2>/dev/null
     done
 
-    # Grace period — generous enough to span timeout(1)'s own --kill-after
-    # escalation so SIGTERM-respecting workloads can finish cleanup before
-    # we escalate to SIGKILL.
-    sleep "${KILL_GRACE_SEC:-10}"
+    # Wait up to the grace period, checking for all targets to exit each second.
+    # Zombies count as exited because their parents may not have reaped them yet.
+    local GRACE_SEC=${KILL_GRACE_SEC:-10} WAITED=0 ALL_EXITED
+    while [ "$WAITED" -lt "$GRACE_SEC" ]; do
+        sleep 1
+        WAITED=$((WAITED + 1))
+        ALL_EXITED=true
+        for PID in $ALL_PIDS_REVERSED $ROOT_PID; do
+            case "$(get_process_state "$PID")" in
+                EXITED|ZOMBIE) ;;
+                *) ALL_EXITED=false; break ;;
+            esac
+        done
+        if [ "$ALL_EXITED" = true ]; then
+            return 0
+        fi
+    done
 
     # Re-verify identity once more before SIGKILL — last chance to bail
     # out if the original process exited and the PID was recycled during

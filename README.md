@@ -34,7 +34,7 @@ A Bash-based batch scheduler for Linux. It starts automatic jobs during configur
 - **Crash-Safe Per-Service Lock**: Scheduled and manual starts take the same exclusive `flock` on `${DB_PATH}.svc.<container>.lock`. A running job inherits the lock, so it can keep blocking another start if it outlives the process that launched it. The scheduler skips a service when it finds that lock held.
 - **Crash-Safe Recovery (PID + starttime identity)**: Each job records a process PID and its `/proc/<pid>/stat` starttime. After a restart, the scheduler verifies the recorded identity before resuming tracking of scheduled jobs. A live manual command keeps responsibility for recording its own result across scheduler restarts.
 - **Single-Instance Lock**: The scheduler holds an `flock` on a lock file at startup. A second scheduler launched against the same DB exits immediately, preventing two main loops from racing on job admission.
-- **Graceful Termination (`KILL_GRACE_SEC`)**: During process-tree cleanup, the scheduler sends `SIGTERM` to the job and its identified descendants, then waits `KILL_GRACE_SEC` seconds (default 10) before sending `SIGKILL` to survivors. When cleanup uses a recorded process start time, the scheduler checks that identity before each signal pass. The workload timeout uses its own 10-second grace period.
+- **Graceful Termination (`KILL_GRACE_SEC`)**: During process-tree cleanup, the scheduler sends `SIGTERM` to the job and its identified descendants, then waits up to `KILL_GRACE_SEC` seconds (default 10) before sending `SIGKILL` to survivors, ending cleanup early if all targets have exited. When cleanup uses a recorded process start time, the scheduler checks that identity before each signal pass. The workload timeout uses its own 10-second grace period.
 - **Signal-Isolated Job Spawning**: Spawned job subshells trap-ignore SIGTERM/SIGINT. This way, when the scheduler receives a shutdown signal, `cleanup_and_exit` walks the recorded `BG_PIDS` deterministically rather than losing track because the broadcast already terminated children out of order.
 - **Scheduler Checks**: The default interval is five minutes, with earlier checks after dispatch or when a tracked job ends. During a working window, the scheduler caps waits at the time left until closing and rechecks the window before dispatch.
 - **Safe Notebook**: It uses special tricks (WAL and Busy Timeout) so many programs can talk to the notebook at the same time without problems.
@@ -436,7 +436,7 @@ with code 1 before it writes anything:
 | `RUN_RETENTION_MIN` | Minimum number of finished runs to keep | `90` |
 | `RUN_RETENTION_DAYS` | Minimum days of run history to keep. Effective retention is `MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)` | `90` |
 | `MANUAL_JOB_RETENTION_DAYS` | How long manual `--service` jobs (no `run_id`) are kept | `30` |
-| `KILL_GRACE_SEC` | Seconds between `SIGTERM` and `SIGKILL` during scheduler process-tree cleanup | `10` |
+| `KILL_GRACE_SEC` | Maximum wait in seconds between `SIGTERM` and `SIGKILL` during scheduler process-tree cleanup | `10` |
 | `IOWAIT_THRESHOLD` | Max allowed I/O Wait (%) | `20` |
 | `SWAP_THRESHOLD` | Max allowed Swap usage (%) | `50` |
 | `INODE_THRESHOLD` | Max allowed Inode usage (%) | `90` |

@@ -5,7 +5,7 @@
 #   - Optional EXPECTED_STARTTIME parameter triggers identity re-verification
 #     immediately before SIGTERM and again before SIGKILL (TOCTOU window
 #     mitigation for stale-expire path).
-#   - KILL_GRACE_SEC env var controls the grace duration (default 10s).
+#   - KILL_GRACE_SEC env var controls the maximum grace duration (default 10s).
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$(dirname "${BASH_SOURCE[0]}")/test_helper.sh"
@@ -108,5 +108,165 @@ else
     PASS=$((PASS + 1))
 fi
 wait "$SENTINEL_PID" 2>/dev/null
+
+# --- 6. Root exits early with a matching starttime ---
+sleep 30 &
+SENTINEL_PID=$!
+sleep 0.1
+REAL_START=$(get_pid_starttime "$SENTINEL_PID")
+
+START=$(date +%s%N)
+KILL_GRACE_SEC=5 kill_process_tree "$SENTINEL_PID" "$REAL_START" >/dev/null 2>&1
+RC=$?
+END=$(date +%s%N)
+ELAPSED_MS=$(( (END - START) / 1000000 ))
+
+assert_eq "Early root exit returns 0 with matching starttime" 0 "$RC"
+if [ "$ELAPSED_MS" -lt 3000 ]; then
+    echo "[Pass] Early root exit took ${ELAPSED_MS}ms (under 3000ms)"
+    PASS=$((PASS + 1))
+else
+    echo "[Fail] Early root exit took ${ELAPSED_MS}ms (expected under 3000ms)"
+    FAIL=$((FAIL + 1))
+fi
+kill -KILL "$SENTINEL_PID" 2>/dev/null
+wait "$SENTINEL_PID" 2>/dev/null
+
+# --- 7. Root and descendant both exit early ---
+bash -c 'sleep 30 & wait' &
+SENTINEL_PID=$!
+for ((try = 0; try < 50; try++)); do
+    CHILD_PID=$(pgrep -P "$SENTINEL_PID" -x sleep)
+    [ -n "$CHILD_PID" ] && break
+    sleep 0.1
+done
+if [ -z "$CHILD_PID" ]; then
+    echo "[Fail] Early tree exit setup: descendant did not start"
+    FAIL=$((FAIL + 1))
+else
+    START=$(date +%s%N)
+    KILL_GRACE_SEC=5 kill_process_tree "$SENTINEL_PID" >/dev/null 2>&1
+    END=$(date +%s%N)
+    ELAPSED_MS=$(( (END - START) / 1000000 ))
+    CHILD_STATE=$(get_process_state "$CHILD_PID")
+
+    if [ "$ELAPSED_MS" -lt 3000 ]; then
+        echo "[Pass] Early tree exit took ${ELAPSED_MS}ms (under 3000ms)"
+        PASS=$((PASS + 1))
+    else
+        echo "[Fail] Early tree exit took ${ELAPSED_MS}ms (expected under 3000ms)"
+        FAIL=$((FAIL + 1))
+    fi
+    if [[ "$CHILD_STATE" == EXITED || "$CHILD_STATE" == ZOMBIE ]]; then
+        echo "[Pass] Early tree exit descendant state is $CHILD_STATE"
+        PASS=$((PASS + 1))
+    else
+        echo "[Fail] Early tree exit descendant state is $CHILD_STATE (expected EXITED or ZOMBIE)"
+        FAIL=$((FAIL + 1))
+    fi
+    kill -KILL "$CHILD_PID" 2>/dev/null
+fi
+kill -KILL "$SENTINEL_PID" 2>/dev/null
+wait "$SENTINEL_PID" 2>/dev/null
+
+# --- 8. Root exits while descendant ignores SIGTERM ---
+bash -c '(trap "" TERM; exec sleep 30) & wait' &
+SENTINEL_PID=$!
+for ((try = 0; try < 50; try++)); do
+    CHILD_PID=$(pgrep -P "$SENTINEL_PID" -x sleep)
+    [ -n "$CHILD_PID" ] && break
+    sleep 0.1
+done
+if [ -z "$CHILD_PID" ]; then
+    echo "[Fail] Resistant descendant setup: descendant did not start"
+    FAIL=$((FAIL + 1))
+else
+    START=$(date +%s%N)
+    KILL_GRACE_SEC=2 kill_process_tree "$SENTINEL_PID" >/dev/null 2>&1
+    END=$(date +%s%N)
+    ELAPSED_MS=$(( (END - START) / 1000000 ))
+    sleep 0.5
+    CHILD_STATE=$(get_process_state "$CHILD_PID")
+
+    if [ "$ELAPSED_MS" -ge 1900 ] && [ "$ELAPSED_MS" -le 5000 ]; then
+        echo "[Pass] Resistant descendant took ${ELAPSED_MS}ms (1900~5000ms)"
+        PASS=$((PASS + 1))
+    else
+        echo "[Fail] Resistant descendant took ${ELAPSED_MS}ms (expected 1900~5000ms)"
+        FAIL=$((FAIL + 1))
+    fi
+    if [[ "$CHILD_STATE" == EXITED || "$CHILD_STATE" == ZOMBIE ]]; then
+        echo "[Pass] Resistant descendant state is $CHILD_STATE"
+        PASS=$((PASS + 1))
+    else
+        echo "[Fail] Resistant descendant state is $CHILD_STATE (expected EXITED or ZOMBIE)"
+        FAIL=$((FAIL + 1))
+    fi
+    kill -KILL "$CHILD_PID" 2>/dev/null
+fi
+kill -KILL "$SENTINEL_PID" 2>/dev/null
+wait "$SENTINEL_PID" 2>/dev/null
+
+# --- 9. Zero grace immediately kills a SIGTERM-resistant process ---
+( trap '' SIGTERM; exec sleep 30 ) &
+SENTINEL_PID=$!
+sleep 0.1
+START=$(date +%s%N)
+KILL_GRACE_SEC=0 kill_process_tree "$SENTINEL_PID" >/dev/null 2>&1
+END=$(date +%s%N)
+ELAPSED_MS=$(( (END - START) / 1000000 ))
+sleep 0.5
+STATE=$(get_process_state "$SENTINEL_PID")
+
+if [ "$ELAPSED_MS" -lt 1000 ]; then
+    echo "[Pass] Zero grace took ${ELAPSED_MS}ms (under 1000ms)"
+    PASS=$((PASS + 1))
+else
+    echo "[Fail] Zero grace took ${ELAPSED_MS}ms (expected under 1000ms)"
+    FAIL=$((FAIL + 1))
+fi
+if [[ "$STATE" == EXITED || "$STATE" == ZOMBIE ]]; then
+    echo "[Pass] Zero grace target state is $STATE"
+    PASS=$((PASS + 1))
+else
+    echo "[Fail] Zero grace target state is $STATE (expected EXITED or ZOMBIE)"
+    FAIL=$((FAIL + 1))
+fi
+kill -KILL "$SENTINEL_PID" 2>/dev/null
+wait "$SENTINEL_PID" 2>/dev/null
+
+# --- 10. Zombie target counts as finished ---
+PIDFILE="$TMPDIR/kill_grace_zombie.pid"
+bash -c 'sleep 30 & echo $! > "$1"; exec sleep 60' _ "$PIDFILE" &
+PARENT_PID=$!
+PARENT_COMM=""
+for ((try = 0; try < 50; try++)); do
+    PARENT_COMM=$(cat "/proc/$PARENT_PID/comm" 2>/dev/null)
+    [ "$PARENT_COMM" = sleep ] && break
+    sleep 0.1
+done
+CHILD_PID=$(cat "$PIDFILE" 2>/dev/null)
+if [ "$PARENT_COMM" != sleep ] || ! [[ "$CHILD_PID" =~ ^[0-9]+$ ]] || [ "$CHILD_PID" -le 1 ]; then
+    echo "[Fail] Zombie setup: parent did not exec sleep or child PID is missing"
+    FAIL=$((FAIL + 1))
+else
+    START=$(date +%s%N)
+    KILL_GRACE_SEC=5 kill_process_tree "$CHILD_PID" >/dev/null 2>&1
+    END=$(date +%s%N)
+    ELAPSED_MS=$(( (END - START) / 1000000 ))
+    CHILD_STATE=$(get_process_state "$CHILD_PID")
+
+    if [ "$ELAPSED_MS" -lt 3000 ]; then
+        echo "[Pass] Zombie target took ${ELAPSED_MS}ms (under 3000ms)"
+        PASS=$((PASS + 1))
+    else
+        echo "[Fail] Zombie target took ${ELAPSED_MS}ms (expected under 3000ms)"
+        FAIL=$((FAIL + 1))
+    fi
+    assert_eq "Zombie target remains ZOMBIE" ZOMBIE "$CHILD_STATE"
+    kill -KILL "$CHILD_PID" 2>/dev/null
+fi
+kill -KILL "$PARENT_PID" 2>/dev/null
+wait "$PARENT_PID" 2>/dev/null
 
 print_test_summary
