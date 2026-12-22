@@ -991,7 +991,8 @@ if [[ "${1-}" != "--no-run" ]]; then
 
     # Handle --init argument — non-destructive: closes current run only.
     # When proceeding, also marks the open run's still-RUNNING jobs as
-    # ORPHANED so `--status` immediately reflects a coherent picture
+    # ORPHANED and stores the run's job counts, so `--status` immediately
+    # reflects a coherent picture
     # (instead of waiting for the next scheduler boot's recovery sweep).
     if [[ "${1-}" == "--init" ]]; then
         acquire_scheduler_lock "--init"
@@ -1007,6 +1008,7 @@ if [[ "${1-}" != "--no-run" ]]; then
             # process risks killing recycled-PID workloads. The next
             # scheduler boot's recovery sweep will reconcile any genuinely
             # live PIDs via (PID, starttime) identity verification.
+            # The job counts match run_close and include the rows just marked.
             # One line, so that sqlite3 skips COMMIT after an error and the
             # whole change is undone.
             if ! RUNNING_JOBS=$("$DB_QUERY" "BEGIN IMMEDIATE; \
@@ -1016,7 +1018,12 @@ duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS
 message='Aborted by --init' \
 WHERE run_id=$OPEN_RUN AND status='RUNNING'; \
 SELECT changes(); \
-UPDATE runs SET status='ABORTED', ended_at=datetime('now','localtime') WHERE id=$OPEN_RUN; \
+UPDATE runs SET status='ABORTED', ended_at=datetime('now','localtime'), \
+completed_count=(SELECT COUNT(*) FROM jobs WHERE run_id=$OPEN_RUN AND status='COMPLETED'), \
+failed_count=(SELECT COUNT(*) FROM jobs WHERE run_id=$OPEN_RUN AND status='FAILED'), \
+timeout_count=(SELECT COUNT(*) FROM jobs WHERE run_id=$OPEN_RUN AND status='TIMEOUT'), \
+orphaned_count=(SELECT COUNT(*) FROM jobs WHERE run_id=$OPEN_RUN AND status='ORPHANED') \
+WHERE id=$OPEN_RUN; \
 COMMIT;"); then
                 log "[Error] --init failed. Use --status to check whether run #$OPEN_RUN and its jobs were changed."
                 exit 1

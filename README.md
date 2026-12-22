@@ -515,6 +515,7 @@ Run an individual test with any of these commands:
 ./tests/test_run_recovery.sh            # Check stale RUNNING runs are recovered to ABORTED on startup
 ./tests/test_manual_run_id.sh           # Check --service jobs pin run_id=NULL (excluded from cycle counters)
 ./tests/test_init_semantics.sh          # Check --init aborts the current run only (non-destructive)
+./tests/test_init_run_counts.sh         # Check --init stores the aborted run's job counts for --status and undoes a failed change
 ./tests/test_status_runs.sh             # Check --status reports the latest run summary and counters
 ./tests/test_retention.sh               # Check history retention, including current-window successes with zero retention
 ./tests/test_log_retention.sh           # Check that cleanup removes only marked daily logs and reports deletion failures

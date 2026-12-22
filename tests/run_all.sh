@@ -30,6 +30,7 @@ TESTS=(
     harness_isolation
     idle_timeout
     init_option
+    init_run_counts
     init_semantics
     init_with_in_flight
     input_validation
