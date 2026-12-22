@@ -74,6 +74,7 @@ TESTS=(
     sigterm_mid_window
     smoke_e2e
     status_last_check
+    status_midnight_snapshot
     status_output
     status_outside_window
     status_partial_aborted

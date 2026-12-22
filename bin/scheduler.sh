@@ -848,11 +848,11 @@ if [[ "${1-}" != "--no-run" ]]; then
 
         START=${START_TIME:-18:00}
         END=${END_TIME:-06:00}
-        CURRENT_TIME=$(date +%H:%M)
+        read -r CURRENT_DAY CURRENT_TIME <<< "$(date '+%F %H:%M')"
         if check_time_range "$START" "$END" "$CURRENT_TIME" >/dev/null; then
             IN_WINDOW=true
             WINDOW_SUMMARY='Window progress'
-            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME")
+            WINDOW_START=$(current_window_start_dt "$START" "$END" "$CURRENT_TIME" "$CURRENT_DAY")
             MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}
             ATTEMPT_LIMIT=$(attempt_limit_column_sql) || exit 1
             UNSTARTED_STATUS='WAITING'
@@ -879,7 +879,7 @@ if [[ "${1-}" != "--no-run" ]]; then
         else
             IN_WINDOW=false
             WINDOW_SUMMARY='Last window'
-            WINDOW_START=$(last_window_start_dt "$START" "$END" "$CURRENT_TIME") || exit 1
+            WINDOW_START=$(last_window_start_dt "$START" "$END" "$CURRENT_TIME" "$CURRENT_DAY") || exit 1
             UNSTARTED_STATUS='NOT RUN'
             ADMISSION_COLUMNS=""
             ADMISSION_JOIN=""

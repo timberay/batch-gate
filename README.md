@@ -535,6 +535,7 @@ Run an individual test with any of these commands:
 ./tests/test_job_executable.sh               # Check workload settings, arguments, exit codes and timeouts
 ./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
+./tests/test_status_midnight_snapshot.sh     # Check --status uses one date and time reading across midnight
 ./tests/test_status_output.sh                # Check the status reports
 ./tests/test_status_window_progress.sh       # Check window progress across manual jobs, retries, and earlier cycles
 ./tests/test_status_partial_aborted.sh       # Check --status renders PARTIAL/ABORTED runs and ORPHANED rows coherently
