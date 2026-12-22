@@ -301,8 +301,9 @@ The scheduler records standard output and standard error together in
 `LOG_DIR/jobs/<database-key>/<service>/job_<job-number>.log` for both manual and
 scheduled runs. The database key is the SHA-256 checksum of the normalized
 absolute database path, so different databases can share a `LOG_DIR`.
-For a failure or timeout, look for the job log path in the daily
-`LOG_DIR/scheduler/scheduler_YYYYMMDD.log` and open it to see the workload output.
+For a failure or timeout, look for the job log path in the `--status` output or
+the daily `LOG_DIR/scheduler/scheduler_YYYYMMDD.log` and open it to see the
+workload output.
 If the job log could not be opened, the scheduler log gives the attempted path
 and the reason. The workload is skipped and the attempt is recorded as `FAILED`.
 
@@ -340,6 +341,19 @@ shows `Last scheduler check: none recorded`.
 
 ```
 Run #1 [COMPLETED, trigger=auto] 2026-04-30 00:15:03 ~ 2026-04-30 01:45:03 | 3/3 done (C=2 F=1 T=0 O=0)
+```
+
+`Failed/timeout job logs` at the bottom gives the job log path for each `FAILED`
+or `TIMEOUT` row in the table. A job is left out if its log file is missing or
+could be modified by another user. The section does not appear if there is
+nothing to list. If a job is `FAILED` because an existing file blocked its log
+path, that older file may be listed; when the scheduler log shows
+`Failed to open job log` for the job, the file is not that job's output, so check
+the scheduler log for the cause.
+
+```
+Failed/timeout job logs:
+  my-service (FAILED, job #12): /path/to/logs/jobs/<database-key>/my-service/job_12.log
 ```
 
 If a service hasn't started, check these in order:
@@ -535,6 +549,7 @@ Run an individual test with any of these commands:
 ./tests/test_job_executable.sh               # Check workload settings, arguments, exit codes and timeouts
 ./tests/test_service_bad_input.sh            # Check --service rejects invalid names, unknown services, and cap/duplicate refusal diagnostics; services with bad names in the DB never run or hold back others; a project path with a space works; ids out of range leave no RUNNING row
 ./tests/test_service_main_loop_collision.sh  # Check --service refuses duplicate dispatch when main loop already has the service RUNNING
+./tests/test_status_job_logs.sh              # Check --status lists the trusted job logs of failed and timed-out jobs below the table
 ./tests/test_status_midnight_snapshot.sh     # Check --status uses one date and time reading across midnight
 ./tests/test_status_output.sh                # Check the status reports
 ./tests/test_status_window_progress.sh       # Check window progress across manual jobs, retries, and earlier cycles

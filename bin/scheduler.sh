@@ -628,19 +628,36 @@ WHERE run_id IS NULL
 "
 }
 
+# Job ids are local to a database. Keep jobs from different DBs separate
+# even when their scheduler logs share a directory. The final dot keeps a
+# trailing newline in the path from being stripped by command substitution.
+# Returns 1 if the path cannot be resolved, 2 if it cannot be hashed.
+resolve_job_log_root() {
+    local CANONICAL_DB_PATH DB_LOG_KEY
+    CANONICAL_DB_PATH=$(realpath -m -- "$DB_PATH" && printf '.') || return 1
+    CANONICAL_DB_PATH=${CANONICAL_DB_PATH%$'\n.'}
+    DB_LOG_KEY=$(printf '%s' "$CANONICAL_DB_PATH" | sha256sum) || return 2
+    JOB_LOG_ROOT="$LOG_DIR/jobs/${DB_LOG_KEY%% *}"
+}
+
 job_log_path() {
     printf '%s/%s/job_%s.log' "$JOB_LOG_ROOT" "$1" "$2"
 }
 
 # Older jobs may have no file. Only link to an existing trusted log.
+trusted_job_log_path() {
+    local FILE
+    [ -n "${JOB_LOG_ROOT:-}" ] || return 1
+    validate_name "$1" 2>/dev/null && valid_id "$2" || return 1
+    FILE=$(job_log_path "$1" "$2")
+    [ -f "$FILE" ] && require_trusted "$FILE" 2>/dev/null || return 1
+    printf '%s' "$FILE"
+}
+
 job_log_note() {
     local FILE
-    [ -n "${JOB_LOG_ROOT:-}" ] || return 0
-    validate_name "$1" 2>/dev/null && valid_id "$2" || return 0
-    FILE=$(job_log_path "$1" "$2")
-    if [ -f "$FILE" ] && require_trusted "$FILE" 2>/dev/null; then
-        printf ' Job log: %s' "$FILE"
-    fi
+    FILE=$(trusted_job_log_path "$1" "$2") || return 0
+    printf ' Job log: %s' "$FILE"
 }
 
 tracked_job_log_note() {
@@ -824,6 +841,10 @@ if [[ "${1-}" != "--no-run" ]]; then
 
     # Handle --status argument
     if [[ "${1-}" == "--status" ]]; then
+        # Without a job log root, only the job log section is left out.
+        JOB_LOG_ROOT=""
+        resolve_job_log_root 2>/dev/null || JOB_LOG_ROOT=""
+
         echo "[Batch Job Execution Summary]"
         echo "-------------------------------------------------------------------------------------------------------------"
 
@@ -901,6 +922,7 @@ if [[ "${1-}" != "--no-run" ]]; then
             SELECT SUM(s.succeeded) OVER (), COUNT(*) OVER (), s.name,
                    COALESCE(j.status, '$UNSTARTED_STATUS'), COALESCE(j.process_state, '-'), j.start_time, j.duration,
                    $STATUS_REASON,
+                   j.id,
                    replace(replace(j.message, char(10), ' '), char(13), ' ')
             FROM active_services s LEFT JOIN jobs j ON j.id=s.latest_job $ADMISSION_JOIN
             ORDER BY CASE j.status
@@ -943,13 +965,17 @@ if [[ "${1-}" != "--no-run" ]]; then
 
         printf "%-25s | %-12s | %-10s | %-20s | %-12s | %-20s\n" "Service Name" "Status" "Process" "Start Time" "Duration" "Message"
         echo "-------------------------------------------------------------------------------------------------------------"
-        while IFS='|' read -r _ _ name status proc_state start duration reason msg; do
+        JOB_LOG_LINES=""
+        while IFS='|' read -r _ _ name status proc_state start duration reason job_id msg; do
             [[ -z "$name" && -z "$status" ]] && continue
             if [ -n "$reason" ]; then
                 msg="${msg:+$msg. }$reason"
             fi
             F_DURATION=$(format_duration "$duration")
             printf "%-25s | %-12s | %-10s | %-20s | %-12s | %-20s\n" "$name" "${status:-WAITING}" "$proc_state" "${start:--}" "$F_DURATION" "${msg:--}"
+            if [[ "$status" == FAILED || "$status" == TIMEOUT ]] && job_log=$(trusted_job_log_path "$name" "$job_id"); then
+                JOB_LOG_LINES+="  $name ($status, job #$job_id): $job_log"$'\n'
+            fi
         done <<< "$STATUS_ROWS"
         echo "-------------------------------------------------------------------------------------------------------------"
 
@@ -959,6 +985,10 @@ if [[ "${1-}" != "--no-run" ]]; then
             else
                 echo "Total Services: $TOTAL | (no runs yet)"
             fi
+        fi
+
+        if [ -n "$JOB_LOG_LINES" ]; then
+            printf 'Failed/timeout job logs:\n%s' "$JOB_LOG_LINES"
         fi
         exit 0
     fi
@@ -1057,19 +1087,17 @@ COMMIT;"); then
 
     validate_job_executable || exit 1
 
-    # Job ids are local to a database. Keep jobs from different DBs separate
-    # even when their scheduler logs share a directory. The final dot keeps a
-    # trailing newline in the path from being stripped by command substitution.
-    if ! CANONICAL_DB_PATH=$(realpath -m -- "$DB_PATH" && printf '.'); then
-        log "[Error] Failed to resolve database path for job logs: '$DB_PATH'."
-        exit 1
-    fi
-    CANONICAL_DB_PATH=${CANONICAL_DB_PATH%$'\n.'}
-    if ! DB_LOG_KEY=$(printf '%s' "$CANONICAL_DB_PATH" | sha256sum); then
-        log "[Error] Failed to compute job log directory for database '$DB_PATH'."
-        exit 1
-    fi
-    JOB_LOG_ROOT="$LOG_DIR/jobs/${DB_LOG_KEY%% *}"
+    resolve_job_log_root
+    case $? in
+        1)
+            log "[Error] Failed to resolve database path for job logs: '$DB_PATH'."
+            exit 1
+            ;;
+        2)
+            log "[Error] Failed to compute job log directory for database '$DB_PATH'."
+            exit 1
+            ;;
+    esac
 
     # Handle --service argument
     if [[ "${1-}" == "--service" ]]; then

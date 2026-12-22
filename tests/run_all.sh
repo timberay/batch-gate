@@ -73,6 +73,7 @@ TESTS=(
     sigterm_cleanup
     sigterm_mid_window
     smoke_e2e
+    status_job_logs
     status_last_check
     status_midnight_snapshot
     status_output
