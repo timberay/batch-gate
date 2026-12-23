@@ -33,7 +33,7 @@
 #   B5   the highest-priority services have bad names → they never run and are
 #        reported by id, while the valid service runs once. The project path
 #        contains a space and the working directory holds files whose names
-#        match BG_PIDS[svc-ok] as a glob pattern.
+#        match BG_PIDS[svc-ok] / BG_JOB_IDS[svc-ok] as a glob pattern.
 #   B6   the next job or run id is out of range → no row is left RUNNING, the
 #        cause is reported, and work resumes after the fix from README.md.
 
@@ -305,13 +305,13 @@ assert_eq "B4h: failed lookup is reported as such" "1 0" \
 
 # ------------------------------------------------------------------
 # B5: bad names already in the DB, a project path with a space, and a
-# working directory with files that match BG_PIDS[svc-ok] as a glob.
+# working directory with files that match BG_PIDS[svc-ok] / BG_JOB_IDS[svc-ok] as a glob.
 # ------------------------------------------------------------------
 pin_resource_readings
 SPACED="$TMPDIR/my project"
 mkdir -p "$SPACED/data" "$SPACED/cwd"
 cp -r "$PROJECT_ROOT/bin" "$PROJECT_ROOT/sql" "$SPACED/"
-touch "$SPACED/cwd/"{BG_PIDS,BG_PREV_STATE,BG_LAST_CPU,BG_IDLE_SINCE}s
+touch "$SPACED/cwd/"{BG_PIDS,BG_JOB_IDS,BG_PREV_STATE,BG_LAST_CPU,BG_IDLE_SINCE}s
 export DB_PATH="$SPACED/data/scheduler.db" LOG_DIR="$SPACED/logs"
 sqlite3 -bail "$DB_PATH" < "$SPACED/sql/init_db.sql" >/dev/null || exit 1
 sqlite3 "$DB_PATH" "INSERT INTO services (id, container_name, priority, is_active) VALUES

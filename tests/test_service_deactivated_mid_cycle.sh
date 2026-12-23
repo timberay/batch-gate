@@ -12,7 +12,7 @@
 #      mid-flight). The operator's intent is "stop dispatching in future
 #      cycles", not "kill what's already running now". reap_bg_processes
 #      and drain_bg_jobs both finalise jobs by their existing row (matched
-#      via BG_PIDS + UPDATE ... WHERE pid=$PID AND status='RUNNING') — they
+#      via BG_PIDS/BG_JOB_IDS + UPDATE ... WHERE id=$JID AND status='RUNNING') — they
 #      do NOT consult services.is_active. The job transitions to COMPLETED
 #      (or its natural terminal state from exit code), not ORPHANED.
 #   2. Within the current run, svc-X already has a row, so the

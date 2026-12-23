@@ -577,6 +577,7 @@ Run an individual test with any of these commands:
 ./tests/test_pid_reuse_cross_restart.sh    # Check recovery + stale-expire never kill an innocent process at a recycled PID
 ./tests/test_svc_lock_orphan_defense.sh    # Check the per-service flock prevents duplicate dispatch when an orphan subshell from a prior crash still holds the lock
 ./tests/test_kill_grace.sh                 # Check kill_process_tree starttime re-verification and KILL_GRACE_SEC env var
+./tests/test_job_id_tracking.sh            # Check job termination/state/log updates track by job id (BG_JOB_IDS), handle invalid ids, PID write failure, restart recovery, and stale expiry
 
 # Code Quality
 ./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.) and wrong setting values, and reads .env without executing it

@@ -519,15 +519,45 @@ run_recover_stale() {
     fi
 }
 
+# update_tracked_job CNAME JOB_ID ASSIGNMENTS: update the RUNNING row of a
+# tracked job. Without a valid id, log an error and leave the DB unchanged.
+update_tracked_job() {
+    if ! valid_id "$2"; then
+        log "[Error] Skipping DB update for $1: missing or invalid job id '$2'."
+        return 1
+    fi
+    "$DB_QUERY" "UPDATE jobs SET $3 WHERE id=$2 AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+}
+
+# untrack_job CNAME: drop the service from every tracking array.
+untrack_job() {
+    unset "BG_PIDS[$1]"
+    unset "BG_JOB_IDS[$1]"
+    unset "BG_PREV_STATE[$1]"
+    unset "BG_LAST_CPU[$1]"
+    unset "BG_IDLE_SINCE[$1]"
+}
+
+# finish_tracked_job CNAME JOB_ID STATUS [MESSAGE]: record the end of a
+# tracked job and stop tracking it, even when the DB update is skipped.
+finish_tracked_job() {
+    update_tracked_job "$1" "$2" "status='$3', process_state='EXITED',
+               end_time=datetime('now', 'localtime'),
+               duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER)${4:+,
+               message='$4'}"
+    untrack_job "$1"
+}
+
 # Drain every PID tracked in BG_PIDS: terminate its process tree and
 # transition the matching DB job row to a terminal status. Shared by the
 # SIGTERM/SIGINT shutdown trap and the end-of-window transition so neither
 # path leaves RUNNING DB rows (which would otherwise linger until 2×
 # JOB_TIMEOUT_SEC) or live background processes consuming off-hours
-# resources. Reads BG_PIDS / BG_PREV_STATE / BG_LAST_CPU / BG_IDLE_SINCE
-# from the caller's scope via bash dynamic scoping — callers in the main
-# loop have them declared; tests can declare local arrays of the same
-# names and exercise this function in isolation.
+# resources. Reads BG_PIDS / BG_JOB_IDS / BG_PREV_STATE / BG_LAST_CPU /
+# BG_IDLE_SINCE from the caller's scope via bash dynamic scoping — callers
+# in the main loop have them declared; tests can declare local arrays of the
+# same names and exercise this function in isolation. The job row is matched
+# by job id; without a valid id only the DB update is skipped.
 # Args: $1 = terminal status (ORPHANED|FAILED|TIMEOUT). Default ORPHANED.
 #       $2 = human-readable message stored on the job row. Default 'Drained'.
 drain_bg_jobs() {
@@ -544,20 +574,15 @@ drain_bg_jobs() {
         log "[Error] drain_bg_jobs: message must not contain single quotes"
         return 1
     fi
-    local CNAME PID
+    local CNAME PID JID
     for CNAME in "${!BG_PIDS[@]}"; do
         PID=${BG_PIDS[$CNAME]}
-        log "Draining $CNAME (PID=$PID): $MSG$(tracked_job_log_note "$CNAME" "$PID")"
+        JID=${BG_JOB_IDS[$CNAME]:-}
+        log "Draining $CNAME (PID=$PID): $MSG$(tracked_job_log_note "$CNAME" "$JID")"
         kill_process_tree "$PID"
-        "$DB_QUERY" "UPDATE jobs SET status='$STATUS', process_state='EXITED',
-                   end_time=datetime('now', 'localtime'),
-                   duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                   message='$MSG' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
-        unset "BG_PIDS[$CNAME]"
-        unset "BG_PREV_STATE[$CNAME]"
-        unset "BG_LAST_CPU[$CNAME]"
-        unset "BG_IDLE_SINCE[$CNAME]"
+        finish_tracked_job "$CNAME" "$JID" "$STATUS" "$MSG"
     done
+    return 0
 }
 
 # Daily retention sweep — keeps MAX(RUN_RETENTION_MIN runs, RUN_RETENTION_DAYS days)
@@ -662,10 +687,9 @@ job_log_note() {
 
 tracked_job_log_note() {
     local JID
-    validate_name "$1" 2>/dev/null && valid_id "$2" 2 || return 0
+    validate_name "$1" 2>/dev/null && valid_id "$2" || return 0
     JID=$("$DB_QUERY" "SELECT j.id FROM jobs j JOIN services s ON s.id=j.service_id
-         WHERE s.container_name='$1' AND j.pid=$2 AND j.status='RUNNING' AND NOT $MANUAL_RUNNING_JOB
-         ORDER BY j.id DESC LIMIT 1;") || return 1
+         WHERE j.id=$2 AND s.container_name='$1' AND j.status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;") || return 1
     job_log_note "$1" "$JID"
 }
 
@@ -1231,6 +1255,7 @@ COMMIT;") || JOB_ID=""
     
     # PID Tracking and State Management
     declare -A BG_PIDS       # KEY=CONTAINER_NAME, VALUE=PID
+    declare -A BG_JOB_IDS    # KEY=CONTAINER_NAME, VALUE=JOB_ID
     declare -A BG_PREV_STATE  # KEY=CONTAINER_NAME, VALUE=last known state
     declare -A BG_LAST_CPU    # KEY=CONTAINER_NAME, VALUE=last sampled CPU jiffies
     declare -A BG_IDLE_SINCE  # KEY=CONTAINER_NAME, VALUE=epoch when idle started (0=active)
@@ -1258,12 +1283,16 @@ COMMIT;") || JOB_ID=""
     reap_bg_processes() {
         for CNAME in "${!BG_PIDS[@]}"; do
             local PID=${BG_PIDS[$CNAME]}
+            local JID=${BG_JOB_IDS[$CNAME]:-}
             local STATE=$(get_process_state "$PID")
             local PREV=${BG_PREV_STATE[$CNAME]:-""}
 
             # Update DB only when state changes
             if [ "$STATE" != "$PREV" ]; then
-                "$DB_QUERY" "UPDATE jobs SET process_state='$STATE' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                # The terminal branches below report an invalid job id themselves.
+                if valid_id "$JID" || [[ ! "$STATE" =~ ^(EXITED|ZOMBIE|STOPPED)$ ]]; then
+                    update_tracked_job "$CNAME" "$JID" "process_state='$STATE'"
+                fi
                 BG_PREV_STATE["$CNAME"]="$STATE"
             fi
 
@@ -1273,52 +1302,31 @@ COMMIT;") || JOB_ID=""
                     local REAP_EXIT=$?
                     log "Process finished: $CNAME (PID=$PID, exit=$REAP_EXIT)"
                     if [ "$REAP_EXIT" -eq 124 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Max duration limit exceeded' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" TIMEOUT "Max duration limit exceeded"
                     elif [ "$REAP_EXIT" -eq 0 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER) WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" COMPLETED
                     else
-                        "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Exit code $REAP_EXIT' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" FAILED "Exit code $REAP_EXIT"
                     fi
-                    unset "BG_PIDS[$CNAME]"
-                    unset "BG_PREV_STATE[$CNAME]"
-                    unset "BG_LAST_CPU[$CNAME]"
-                    unset "BG_IDLE_SINCE[$CNAME]"
                     ;;
                 ZOMBIE)
                     wait "$PID" 2>/dev/null
                     local REAP_EXIT=$?
                     log "[Warning] Zombie reaped: $CNAME (PID=$PID, exit=$REAP_EXIT)"
                     if [ "$REAP_EXIT" -eq 124 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED',
-                                   end_time=datetime('now', 'localtime'),
-                                   duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                                   message='Zombie reaped - timeout' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" TIMEOUT "Zombie reaped - timeout"
                     elif [ "$REAP_EXIT" -eq 0 ]; then
-                        "$DB_QUERY" "UPDATE jobs SET status='COMPLETED', process_state='EXITED',
-                                   end_time=datetime('now', 'localtime'),
-                                   duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER)
-                                   WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" COMPLETED
                     else
-                        "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED',
-                                   end_time=datetime('now', 'localtime'),
-                                   duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER),
-                                   message='Zombie reaped - exit $REAP_EXIT' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
+                        finish_tracked_job "$CNAME" "$JID" FAILED "Zombie reaped - exit $REAP_EXIT"
                     fi
-                    unset "BG_PIDS[$CNAME]"
-                    unset "BG_PREV_STATE[$CNAME]"
-                    unset "BG_LAST_CPU[$CNAME]"
-                    unset "BG_IDLE_SINCE[$CNAME]"
                     ;;
                 STOPPED)
-                    log "[Warning] Process stopped: $CNAME (PID=$PID). Terminating process tree...$(tracked_job_log_note "$CNAME" "$PID")"
+                    log "[Warning] Process stopped: $CNAME (PID=$PID). Terminating process tree...$(tracked_job_log_note "$CNAME" "$JID")"
                     kill -CONT "$PID" 2>/dev/null
                     kill_process_tree "$PID"
                     wait "$PID" 2>/dev/null
-                    "$DB_QUERY" "UPDATE jobs SET status='FAILED', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Process was stopped (SIGSTOP), terminated' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
-                    unset "BG_PIDS[$CNAME]"
-                    unset "BG_PREV_STATE[$CNAME]"
-                    unset "BG_LAST_CPU[$CNAME]"
-                    unset "BG_IDLE_SINCE[$CNAME]"
+                    finish_tracked_job "$CNAME" "$JID" FAILED "Process was stopped (SIGSTOP), terminated"
                     ;;
                 DISK_WAIT)
                     log "[Warning] Process in uninterruptible I/O: $CNAME (PID=$PID). Will retry on next reap cycle."
@@ -1347,14 +1355,11 @@ COMMIT;") || JOB_ID=""
                                 NOW=$(date +%s)
                                 local ELAPSED=$(( NOW - BG_IDLE_SINCE[$CNAME] ))
                                 if [ "$ELAPSED" -ge "$JOB_IDLE_TIMEOUT" ]; then
-                                    log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating...$(tracked_job_log_note "$CNAME" "$PID")"
+                                    log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating...$(tracked_job_log_note "$CNAME" "$JID")"
                                     kill_process_tree "$PID"
                                     wait "$PID" 2>/dev/null
-                                    "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', process_state='EXITED', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Idle timeout after ${ELAPSED}s' WHERE pid=$PID AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
-                                    unset "BG_PIDS[$CNAME]"
-                                    unset "BG_PREV_STATE[$CNAME]"
-                                    unset "BG_LAST_CPU[$CNAME]"
-                                    unset "BG_IDLE_SINCE[$CNAME]"
+                                    finish_tracked_job "$CNAME" "$JID" TIMEOUT "Idle timeout after ${ELAPSED}s"
+                                    continue
                                 fi
                             fi
                         else
@@ -1424,7 +1429,7 @@ COMMIT;") || JOB_ID=""
                 "$DB_QUERY" "UPDATE jobs SET status='ORPHANED', process_state='UNKNOWN' WHERE id=$JID;"
             elif [ -n "$JSTART" ] && verify_pid_identity "$JPID" "$JSTART"; then
                 log "[Recovery] Restored job tracking for $JCNAME (PID=$JPID, starttime=$JSTART)$(job_log_note "$JCNAME" "$JID")"
-                BG_PIDS["$JCNAME"]=$JPID
+                BG_JOB_IDS["$JCNAME"]=$JID BG_PIDS["$JCNAME"]=$JPID
                 BG_PREV_STATE["$JCNAME"]="RUNNING"
                 RECOVERED_PIDS+=("$JPID")
             else
@@ -1519,10 +1524,9 @@ COMMIT;") || JOB_ID=""
                     log "[Warning] Skipping kill for $JCNAME: PID=$JPID has no recorded starttime (legacy row)."
                 fi
                 "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id=$JID;"
-                unset "BG_PIDS[$JCNAME]" 2>/dev/null
-                unset "BG_PREV_STATE[$JCNAME]" 2>/dev/null
-                unset "BG_LAST_CPU[$JCNAME]" 2>/dev/null
-                unset "BG_IDLE_SINCE[$JCNAME]" 2>/dev/null
+                if [ "${BG_JOB_IDS[$JCNAME]:-}" = "$JID" ]; then
+                    untrack_job "$JCNAME"
+                fi
             done <<< "$STALE_JOBS"
         fi
 
@@ -1797,10 +1801,12 @@ COMMIT;") || JOB_ID=""
                                 # the (PID, starttime) tuple to avoid SIGKILLing an
                                 # unrelated process that happens to occupy the same PID.
                                 PID_STARTTIME=$(get_pid_starttime "$PID")
-                                BG_PIDS["$CONTAINER_NAME"]=$PID
+                                BG_JOB_IDS["$CONTAINER_NAME"]=$JOB_ID BG_PIDS["$CONTAINER_NAME"]=$PID
                                 BG_PREV_STATE["$CONTAINER_NAME"]="RUNNING"
                                 # Update DB with PID + starttime for crash-safe recovery
-                                "$DB_QUERY" "UPDATE jobs SET pid=$PID, pid_starttime=${PID_STARTTIME:-NULL}, process_state='RUNNING' WHERE id=$JOB_ID;"
+                                if ! "$DB_QUERY" "UPDATE jobs SET pid=$PID, pid_starttime=${PID_STARTTIME:-NULL}, process_state='RUNNING' WHERE id=$JOB_ID;"; then
+                                    log "[Warning] Failed to record PID=$PID for $CONTAINER_NAME (Job ID: $JOB_ID)."
+                                fi
                                 log "Background PID=$PID started for $CONTAINER_NAME (Job ID: $JOB_ID)"
                                 OUT_OF_RANGE_REPORTED=""
                                 BG_LAST_CPU["$CONTAINER_NAME"]=""

@@ -36,6 +36,7 @@ TESTS=(
     input_validation
     instance_lock
     job_executable
+    job_id_tracking
     job_logs
     kill_grace
     kill_validation

@@ -10,8 +10,8 @@
 # scoped per run_id.
 #
 # The fix introduces `drain_bg_jobs` (shared with cleanup_and_exit): for
-# every PID tracked in BG_PIDS, kill the process tree and transition the
-# DB row to a terminal status with an explanatory message.
+# every job tracked in BG_PIDS/BG_JOB_IDS, kill the process tree and transition
+# the DB row (by job_id) to a terminal status with an explanatory message.
 
 source "$(dirname "$0")/test_helper.sh"
 
@@ -33,7 +33,7 @@ fi
 
 # Set up the BG_PIDS family in this test's scope; bash's dynamic scoping
 # lets drain_bg_jobs read them. Mirrors the arrays the main loop maintains.
-declare -A BG_PIDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
+declare -A BG_PIDS BG_JOB_IDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
 
 # Spawn a long-running child that ignores SIGTERM — same trap pattern the
 # real scheduler wraps its background tasks in, so this exercises the
@@ -43,10 +43,12 @@ CHILD=$!
 BG_PIDS["svc-x"]=$CHILD
 BG_PREV_STATE["svc-x"]="RUNNING"
 
-# Open a run and record the matching RUNNING job row (UPDATE finds it by PID).
+# Open a run and record the matching RUNNING job row (UPDATE finds it by job_id).
 RID=$(run_open_if_none auto)
-$DB_QUERY "INSERT INTO jobs(service_id, run_id, status, start_time, pid)
-           VALUES (1, $RID, 'RUNNING', datetime('now','localtime'), $CHILD);"
+JID=$($DB_QUERY "INSERT INTO jobs(service_id, run_id, status, start_time, pid)
+                 VALUES (1, $RID, 'RUNNING', datetime('now','localtime'), $CHILD);
+                 SELECT last_insert_rowid();")
+BG_JOB_IDS["svc-x"]=$JID
 
 if kill -0 $CHILD 2>/dev/null; then
     PASS=$((PASS+1)); echo "[Pass] pre-condition: child PID=$CHILD alive"
@@ -57,6 +59,7 @@ fi
 drain_bg_jobs ORPHANED "Window closed"
 
 assert_eq "BG_PIDS cleared after drain" "0" "${#BG_PIDS[@]}"
+assert_eq "BG_JOB_IDS cleared after drain" "0" "${#BG_JOB_IDS[@]}"
 assert_eq "BG_PREV_STATE cleared after drain" "0" "${#BG_PREV_STATE[@]}"
 
 STATUS=$($DB_QUERY "SELECT status FROM jobs WHERE pid=$CHILD;")
@@ -96,8 +99,8 @@ echo "--- Stale RUNNING regression: window-close path no longer leaves zombies -
 TEST_DB2=$(setup_test_db) || exit 1; export DB_PATH="$TEST_DB2"
 export KILL_GRACE_SEC=1
 $DB_QUERY "INSERT INTO services(container_name, is_active) VALUES ('svc-y',1);"
-unset BG_PIDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
-declare -A BG_PIDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
+unset BG_PIDS BG_JOB_IDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
+declare -A BG_PIDS BG_JOB_IDS BG_PREV_STATE BG_LAST_CPU BG_IDLE_SINCE
 
 ( trap '' SIGTERM SIGINT; sleep 60 ) &
 CHILD2=$!
@@ -105,11 +108,14 @@ BG_PIDS["svc-y"]=$CHILD2
 BG_PREV_STATE["svc-y"]="RUNNING"
 
 R1=$(run_open_if_none auto)
-$DB_QUERY "INSERT INTO jobs(service_id, run_id, status, start_time, pid)
-           VALUES (1, $R1, 'RUNNING', datetime('now','localtime'), $CHILD2);"
+JID2=$($DB_QUERY "INSERT INTO jobs(service_id, run_id, status, start_time, pid)
+                  VALUES (1, $R1, 'RUNNING', datetime('now','localtime'), $CHILD2);
+                  SELECT last_insert_rowid();")
+BG_JOB_IDS["svc-y"]=$JID2
 
 # Simulate the window-close branch: drain, then PARTIAL.
 drain_bg_jobs ORPHANED "Window closed"
+assert_eq "BG_JOB_IDS cleared after second drain" "0" "${#BG_JOB_IDS[@]}"
 run_close "$R1" PARTIAL
 
 LEFT=$($DB_QUERY "SELECT COUNT(*) FROM jobs WHERE run_id=$R1 AND status='RUNNING';")
