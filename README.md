@@ -18,7 +18,7 @@ A Bash-based batch scheduler for Linux. It starts automatic jobs during configur
 - **Cycle-Based History (Runs)**: The scheduler opens a cycle when work is pending during a working window. Each cycle has a row in `runs` and closes with one of these statuses.
   - `COMPLETED` means dispatch for the cycle has finished and all its jobs have reached a final status. The cycle can include failed jobs.
   - `PARTIAL` marks a cycle still open when the working window closes. The scheduler terminates its in-flight automatic jobs and records them as `ORPHANED` with the message `Window closed`.
-  - `ABORTED` marks a cycle closed during shutdown or crash recovery.
+  - `ABORTED` marks a cycle closed during shutdown or crash recovery. If the scheduler had already decided to close the cycle as `COMPLETED` or `PARTIAL` but could not record it yet, shutdown keeps that status.
   Manual `--service NAME` jobs are recorded with `run_id=NULL` and have a separate retention setting.
 - **Working-Window Retries**: The scheduler stops dispatching a service automatically
   once it succeeds in the window or reaches its configured attempt limit. A failed
@@ -70,7 +70,7 @@ batch-gate/
 ## How to Get Started
 
 ### 1. What You Need
-- Linux with Bash, SQLite3, GNU command-line tools such as `timeout`, `realpath`
+- Linux with Bash 5.1 or later, SQLite3, GNU command-line tools such as `timeout`, `realpath`
   and `sha256sum`, and `flock` from `util-linux`.
 - Monitoring tools including `vmstat`, `iostat`, `nproc`, `awk`, `df` and `ip`.
   On Debian or Ubuntu, install missing packages with
@@ -210,7 +210,9 @@ WantedBy=default.target
 
 Choose `TimeoutStopSec` long enough for all scheduled jobs to finish their
 shutdown grace periods. The scheduler handles scheduled jobs on termination and
-records their results. Manual `--service` commands run independently.
+records their results. If the final job results or the cycle close cannot be
+written to the database, it logs an `[Error]` and exits with code 1; otherwise it
+exits with code 0. Manual `--service` commands run independently.
 
 ```bash
 systemctl --user daemon-reload
@@ -578,6 +580,7 @@ Run an individual test with any of these commands:
 ./tests/test_svc_lock_orphan_defense.sh    # Check the per-service flock prevents duplicate dispatch when an orphan subshell from a prior crash still holds the lock
 ./tests/test_kill_grace.sh                 # Check kill_process_tree starttime re-verification and KILL_GRACE_SEC env var
 ./tests/test_job_id_tracking.sh            # Check job termination/state/log updates track by job id (BG_JOB_IDS), handle invalid ids, PID write failure, restart recovery, and stale expiry
+./tests/test_db_failure_recovery.sh        # Check DB write failure deferral/recovery, fast stop-flag shutdown, cycle-close deferral, startup recovery retry, and exit code 1 on shutdown DB failures
 
 # Code Quality
 ./tests/test_input_validation.sh    # Check if the helper rejects bad input (SQL injection etc.) and wrong setting values, and reads .env without executing it

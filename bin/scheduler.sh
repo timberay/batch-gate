@@ -386,9 +386,10 @@ VALID_SERVICE="(s.id BETWEEN 1 AND $MAX_ID
     AND length(s.container_name) <= $(service_name_max))"
 
 # Query for jobs and their services; callers append conditions. Prints
-# "id|pid|starttime|name", with an empty pid or starttime if none was recorded,
-# or "id|INVALID||" if any of the values is damaged.
-SELECT_JOBS="SELECT j.id, CASE WHEN $VALID_SERVICE
+# "id|status|pid|starttime|name", with an empty pid or starttime if none was
+# recorded, or "id|status|INVALID||" if any of the values is damaged. Callers
+# select on the status, so it is one of the known values.
+SELECT_JOBS="SELECT j.id, j.status, CASE WHEN $VALID_SERVICE
         AND (j.pid IS NULL OR (typeof(j.pid)='integer' AND j.pid BETWEEN 2 AND $MAX_ID))
         AND (j.pid_starttime IS NULL OR (typeof(j.pid_starttime)='integer' AND j.pid_starttime BETWEEN 1 AND $MAX_ID))
     THEN ifnull(j.pid, '') || '|' || ifnull(j.pid_starttime, '') || '|' || s.container_name
@@ -505,27 +506,116 @@ run_can_close_naturally() {
 
 # Sweep stale RUNNING runs left over from a prior crashed scheduler. Mirrors
 # the ORPHANED-jobs recovery sweep below — both run unconditionally on
-# scheduler start. Idempotent: a second call is a no-op because the first
-# already moved every RUNNING row to ABORTED.
+# scheduler start. Returns 1 if the lookup or any close fails, after trying
+# every run. Idempotent: the main loop calls it again until it returns 0, and
+# a further call is a no-op because every RUNNING row is ABORTED by then.
 run_recover_stale() {
-    local STALE
-    STALE=$("$DB_QUERY" "SELECT id FROM runs WHERE status='RUNNING';")
+    local STALE RESULT=0
+    STALE=$("$DB_QUERY" "SELECT id FROM runs WHERE status='RUNNING';") ||
+        { log "[Error] run_recover_stale: cannot look up open runs."; return 1; }
     if [ -n "$STALE" ]; then
         while read -r RID; do
             [ -z "$RID" ] && continue
             log "[Recovery] Closing stale RUNNING run #$RID as ABORTED."
-            run_close "$RID" ABORTED
+            run_close "$RID" ABORTED || RESULT=1
         done <<< "$STALE"
     fi
+    return "$RESULT"
+}
+
+# Set by the SIGTERM/SIGINT trap. The main loop exits at its next safe point.
+STOP_REQUESTED=0
+
+# Job results that are not in the database yet. KEY=JOB_ID,
+# VALUE=expected_status|status|end_time|ps_mode|message. ps_mode is E to set
+# process_state to EXITED, or - to keep it. An entry has no PID, so a retry
+# never waits for or signals a process.
+declare -A BG_PENDING_UPDATES=()
+
+# require_bash_wait_p_version [MAJOR] [MINOR]: wait_for_pid needs "wait -p"
+# from Bash 5.1. Both default to the running shell.
+require_bash_wait_p_version() {
+    local MAJOR="${1:-${BASH_VERSINFO[0]}}" MINOR="${2:-${BASH_VERSINFO[1]}}"
+    (( MAJOR > 5 || (MAJOR == 5 && MINOR >= 1) ))
+}
+
+# wait_for_pid PID: wait for a child and return its exit code, even when a
+# trapped signal interrupts the wait. Returns 127 if PID is not a child.
+wait_for_pid() {
+    local PID="$1" PARENT DONE RC
+    # In a subshell, "wait -n" reports a live job of the parent shell as done.
+    PARENT=$(awk '/^PPid:/ {print $2}' "/proc/$PID/status" 2>/dev/null)
+    if [ -n "$PARENT" ] && [ "$PARENT" != "$BASHPID" ]; then
+        return 127
+    fi
+    while true; do
+        wait -n -p DONE "$PID" 2>/dev/null
+        RC=$?
+        # DONE stays unset unless the child was reaped by this call.
+        if [ -z "${DONE:-}" ] && [ "$RC" -gt 128 ]; then
+            continue
+        elif [ -z "${DONE:-}" ] && [ "$RC" -eq 127 ]; then
+            # Bash 5.1 and 5.2 do not find a child that they already reported.
+            # A plain wait still has its exit code and does not block.
+            wait "$PID" 2>/dev/null
+            RC=$?
+        fi
+        return "$RC"
+    done
+}
+
+# record_pending_job_update JOB_ID EXPECTED_STATUS STATUS END_TS PS_MODE [MESSAGE]
+record_pending_job_update() {
+    BG_PENDING_UPDATES["$1"]="$2|$3|$4|$5|${6:-}"
+}
+
+# write_pending_job_update JOB_ID: write one pending result. Returns 1 and
+# keeps the entry on a database error. Otherwise the entry is dropped, with a
+# warning if the row was changed to something else in the meantime.
+write_pending_job_update() {
+    local JID="$1" EXP_ST NEW_ST END_TS PS_MODE MSG CHANGED ROW
+    IFS='|' read -r EXP_ST NEW_ST END_TS PS_MODE MSG <<< "${BG_PENDING_UPDATES[$JID]}"
+    [ "$PS_MODE" = E ] && PS_MODE=", process_state='EXITED'" || PS_MODE=""
+    # sqlite3 runs without -bail, so changes() alone cannot show an error.
+    CHANGED=$("$DB_QUERY" "UPDATE jobs SET status='$NEW_ST'$PS_MODE,
+               end_time='$END_TS',
+               duration=CAST(strftime('%s', '$END_TS') - strftime('%s', start_time) AS INTEGER)${MSG:+,
+               message='$MSG'}
+               WHERE id=$JID AND status='$EXP_ST' AND NOT $MANUAL_RUNNING_JOB AND NOT $MANUAL_UNKNOWN_JOB;
+               SELECT changes();") || return 1
+    case "$CHANGED" in
+        1) ;;
+        0)
+            ROW=$("$DB_QUERY" "SELECT status || '|' || ifnull(process_state, '') FROM jobs WHERE id=$JID;") || return 1
+            if [[ "$ROW" != "$NEW_ST|"* || "$ROW" == *"|MANUAL_RUNNING" || "$ROW" == *"|MANUAL_UNKNOWN" ]]; then
+                log "[Warning] Not recording $NEW_ST for job id=$JID: expected $EXP_ST, found '${ROW:-no row}'."
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+    unset "BG_PENDING_UPDATES[$JID]"
+}
+
+# Try every pending result once. Returns 1 if any is still pending.
+flush_pending_job_updates() {
+    local JID RESULT=0
+    for JID in "${!BG_PENDING_UPDATES[@]}"; do
+        write_pending_job_update "$JID" || RESULT=1
+    done
+    return "$RESULT"
+}
+
+# check_tracked_job_id CNAME JOB_ID: log an error if the id is not usable.
+check_tracked_job_id() {
+    valid_id "$2" && return 0
+    log "[Error] Skipping DB update for $1: missing or invalid job id '$2'."
+    return 1
 }
 
 # update_tracked_job CNAME JOB_ID ASSIGNMENTS: update the RUNNING row of a
 # tracked job. Without a valid id, log an error and leave the DB unchanged.
 update_tracked_job() {
-    if ! valid_id "$2"; then
-        log "[Error] Skipping DB update for $1: missing or invalid job id '$2'."
-        return 1
-    fi
+    check_tracked_job_id "$1" "$2" || return 1
     "$DB_QUERY" "UPDATE jobs SET $3 WHERE id=$2 AND status='RUNNING' AND NOT $MANUAL_RUNNING_JOB;"
 }
 
@@ -538,19 +628,49 @@ untrack_job() {
     unset "BG_IDLE_SINCE[$1]"
 }
 
-# finish_tracked_job CNAME JOB_ID STATUS [MESSAGE]: record the end of a
-# tracked job and stop tracking it, even when the DB update is skipped.
-finish_tracked_job() {
-    update_tracked_job "$1" "$2" "status='$3', process_state='EXITED',
-               end_time=datetime('now', 'localtime'),
-               duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER)${4:+,
-               message='$4'}"
+# untrack_job_by_id JOB_ID: drop the job under any service name, which may have
+# changed since the job started.
+untrack_job_by_id() {
+    local K
+    for K in "${!BG_JOB_IDS[@]}"; do
+        [ "${BG_JOB_IDS[$K]}" = "$1" ] && untrack_job "$K"
+    done
+}
+
+# defer_tracked_job CNAME JOB_ID STATUS [MESSAGE]: keep the result of a job that
+# has just ended as pending and stop tracking its process, without using the
+# DB. Without a valid id, only stop tracking and return 1.
+defer_tracked_job() {
+    if ! check_tracked_job_id "$1" "$2"; then
+        untrack_job "$1"
+        return 1
+    fi
+    record_pending_job_update "$2" RUNNING "$3" "$(date '+%F %H:%M:%S')" E "${4:-}"
     untrack_job "$1"
 }
 
+# finish_tracked_job CNAME JOB_ID STATUS [MESSAGE]: record the end of a
+# tracked job and stop tracking it. If the DB update fails, the result stays
+# pending for the next check.
+finish_tracked_job() {
+    defer_tracked_job "$@" || return 0
+    write_pending_job_update "$2"
+}
+
+# expire_stale_job JOB_ID STATUS: record a stale job as TIMEOUT. STATUS is its
+# current status, RUNNING or ORPHANED.
+expire_stale_job() {
+    record_pending_job_update "$1" "$2" TIMEOUT "$(date '+%F %H:%M:%S')" - "Stale auto-expired"
+    untrack_job_by_id "$1"
+    write_pending_job_update "$1"
+}
+
 # Drain every PID tracked in BG_PIDS: terminate its process tree and
-# transition the matching DB job row to a terminal status. Shared by the
-# SIGTERM/SIGINT shutdown trap and the end-of-window transition so neither
+# transition the matching DB job row to a terminal status. All processes end
+# before the first DB access, so a slow or failing DB cannot keep them alive.
+# Then every pending result, including earlier ones, is written once; those
+# that fail stay in BG_PENDING_UPDATES for the caller. Shared by the
+# SIGTERM/SIGINT shutdown path and the end-of-window transition so neither
 # path leaves RUNNING DB rows (which would otherwise linger until 2×
 # JOB_TIMEOUT_SEC) or live background processes consuming off-hours
 # resources. Reads BG_PIDS / BG_JOB_IDS / BG_PREV_STATE / BG_LAST_CPU /
@@ -558,6 +678,7 @@ finish_tracked_job() {
 # in the main loop have them declared; tests can declare local arrays of the
 # same names and exercise this function in isolation. The job row is matched
 # by job id; without a valid id only the DB update is skipped.
+# Returns 0 for valid arguments, even if a result stays pending.
 # Args: $1 = terminal status (ORPHANED|FAILED|TIMEOUT). Default ORPHANED.
 #       $2 = human-readable message stored on the job row. Default 'Drained'.
 drain_bg_jobs() {
@@ -578,10 +699,14 @@ drain_bg_jobs() {
     for CNAME in "${!BG_PIDS[@]}"; do
         PID=${BG_PIDS[$CNAME]}
         JID=${BG_JOB_IDS[$CNAME]:-}
-        log "Draining $CNAME (PID=$PID): $MSG$(tracked_job_log_note "$CNAME" "$JID")"
+        log "Draining $CNAME (PID=$PID): $MSG$(job_log_note "$CNAME" "$JID")"
         kill_process_tree "$PID"
-        finish_tracked_job "$CNAME" "$JID" "$STATUS" "$MSG"
+        # Even SIGKILL does not end a process in uninterruptible I/O. Waiting
+        # for it could block the other jobs and the DB writes indefinitely.
+        [ "$(get_process_state "$PID")" = DISK_WAIT ] || wait_for_pid "$PID"
+        defer_tracked_job "$CNAME" "$JID" "$STATUS" "$MSG"
     done
+    flush_pending_job_updates || true
     return 0
 }
 
@@ -1239,6 +1364,11 @@ COMMIT;") || JOB_ID=""
         exit "$REAP_EXIT"
     fi
 
+    if ! require_bash_wait_p_version; then
+        log "[Error] Bash 5.1 or later is required (found $BASH_VERSION). Refusing to start."
+        exit 1
+    fi
+
     acquire_scheduler_lock "Start"
 
     log "Batch Gate Started."
@@ -1260,25 +1390,68 @@ COMMIT;") || JOB_ID=""
     declare -A BG_LAST_CPU    # KEY=CONTAINER_NAME, VALUE=last sampled CPU jiffies
     declare -A BG_IDLE_SINCE  # KEY=CONTAINER_NAME, VALUE=epoch when idle started (0=active)
 
-    # Graceful shutdown handler
+    # Log why the shutdown could not record everything, and exit with 1.
+    fail_shutdown() {
+        log "[Error] Shutdown incomplete: $1"
+        exit 1
+    }
+
+    # Graceful shutdown. Runs once, from check_stop_requested.
     cleanup_and_exit() {
         log "Received shutdown signal. Cleaning up..."
         drain_bg_jobs ORPHANED "Scheduler shutdown"
+        # Closing a run stores its job counts, so leave it open for the next
+        # start if a job result is still missing.
+        if [ "${#BG_PENDING_UPDATES[@]}" -gt 0 ]; then
+            fail_shutdown "${#BG_PENDING_UPDATES[@]} job result(s) not recorded. The open run is left as is."
+        fi
+        if [ "${STALE_RECOVERY_PENDING:-0}" -eq 1 ]; then
+            run_recover_stale || fail_shutdown "stale runs could not be closed."
+        fi
         # Close the in-flight run (if any) so a future scheduler restart
         # does not see a stale RUNNING row and refuse to open a fresh run
-        # on the next window entry. Read from DB (not $CURRENT_RUN_ID)
-        # because the trap may fire after a PARTIAL-close has already
-        # cleared the cached id.
-        local OPEN_RUN
-        OPEN_RUN=$(run_current_id)
-        if [ -n "$OPEN_RUN" ]; then
-            log "Closing run #$OPEN_RUN as ABORTED (scheduler shutdown)."
-            run_close "$OPEN_RUN" ABORTED
+        # on the next window entry. A run whose close was deferred keeps the
+        # status decided first. Otherwise read from DB (not $CURRENT_RUN_ID),
+        # because the cached id may be unset while a run is open.
+        if [ -n "${PENDING_CLOSE_RUN_ID:-}" ]; then
+            try_close_pending_run || fail_shutdown "run #$PENDING_CLOSE_RUN_ID could not be closed as $PENDING_CLOSE_STATUS."
+        else
+            local OPEN_RUN
+            OPEN_RUN=$(run_current_id) || fail_shutdown "cannot look up the open run."
+            if [ -n "$OPEN_RUN" ]; then
+                log "Closing run #$OPEN_RUN as ABORTED (scheduler shutdown)."
+                run_close "$OPEN_RUN" ABORTED || fail_shutdown "run #$OPEN_RUN could not be closed as ABORTED."
+            fi
         fi
         log "Shutdown complete."
         exit 0
     }
-    trap cleanup_and_exit SIGTERM SIGINT
+
+    # The trap only sets a flag, so a signal cannot interrupt a job start or
+    # the recording of a result. check_stop_requested marks the safe points.
+    request_stop() { STOP_REQUESTED=1; }
+    trap request_stop SIGTERM SIGINT
+    check_stop_requested() { [ "${STOP_REQUESTED:-0}" -eq 1 ] && cleanup_and_exit; }
+
+    # defer_run_close RUN_ID STATUS: hand the current run over for closing. The
+    # id and the status decided first are kept until the close succeeds.
+    defer_run_close() {
+        PENDING_CLOSE_RUN_ID="$1"
+        PENDING_CLOSE_STATUS="$2"
+        CURRENT_RUN_ID=""
+    }
+
+    # Close the run kept by defer_run_close. Returns 1 while a job result is
+    # pending, because the stored job counts would miss it, or if the DB fails.
+    try_close_pending_run() {
+        local REASON="all dispatched services reached a terminal status"
+        [ "${#BG_PENDING_UPDATES[@]}" -eq 0 ] || return 1
+        run_close "$PENDING_CLOSE_RUN_ID" "$PENDING_CLOSE_STATUS" || return 1
+        [ "$PENDING_CLOSE_STATUS" = PARTIAL ] && REASON="working window closed"
+        log "Run #$PENDING_CLOSE_RUN_ID closed $PENDING_CLOSE_STATUS ($REASON)."
+        PENDING_CLOSE_RUN_ID=""
+        PENDING_CLOSE_STATUS=""
+    }
 
     reap_bg_processes() {
         for CNAME in "${!BG_PIDS[@]}"; do
@@ -1289,8 +1462,9 @@ COMMIT;") || JOB_ID=""
 
             # Update DB only when state changes
             if [ "$STATE" != "$PREV" ]; then
-                # The terminal branches below report an invalid job id themselves.
-                if valid_id "$JID" || [[ ! "$STATE" =~ ^(EXITED|ZOMBIE|STOPPED)$ ]]; then
+                # The terminal branches below record the final state themselves.
+                # A DB wait here would only delay the end time that they take.
+                if [[ ! "$STATE" =~ ^(EXITED|ZOMBIE|STOPPED)$ ]]; then
                     update_tracked_job "$CNAME" "$JID" "process_state='$STATE'"
                 fi
                 BG_PREV_STATE["$CNAME"]="$STATE"
@@ -1298,7 +1472,7 @@ COMMIT;") || JOB_ID=""
 
             case "$STATE" in
                 EXITED)
-                    wait "$PID" 2>/dev/null
+                    wait_for_pid "$PID"
                     local REAP_EXIT=$?
                     log "Process finished: $CNAME (PID=$PID, exit=$REAP_EXIT)"
                     if [ "$REAP_EXIT" -eq 124 ]; then
@@ -1310,7 +1484,7 @@ COMMIT;") || JOB_ID=""
                     fi
                     ;;
                 ZOMBIE)
-                    wait "$PID" 2>/dev/null
+                    wait_for_pid "$PID"
                     local REAP_EXIT=$?
                     log "[Warning] Zombie reaped: $CNAME (PID=$PID, exit=$REAP_EXIT)"
                     if [ "$REAP_EXIT" -eq 124 ]; then
@@ -1325,7 +1499,7 @@ COMMIT;") || JOB_ID=""
                     log "[Warning] Process stopped: $CNAME (PID=$PID). Terminating process tree...$(tracked_job_log_note "$CNAME" "$JID")"
                     kill -CONT "$PID" 2>/dev/null
                     kill_process_tree "$PID"
-                    wait "$PID" 2>/dev/null
+                    wait_for_pid "$PID"
                     finish_tracked_job "$CNAME" "$JID" FAILED "Process was stopped (SIGSTOP), terminated"
                     ;;
                 DISK_WAIT)
@@ -1357,7 +1531,7 @@ COMMIT;") || JOB_ID=""
                                 if [ "$ELAPSED" -ge "$JOB_IDLE_TIMEOUT" ]; then
                                     log "[Idle Timeout] $CNAME (PID=$PID): idle for ${ELAPSED}s (limit: ${JOB_IDLE_TIMEOUT}s). Terminating...$(tracked_job_log_note "$CNAME" "$JID")"
                                     kill_process_tree "$PID"
-                                    wait "$PID" 2>/dev/null
+                                    wait_for_pid "$PID"
                                     finish_tracked_job "$CNAME" "$JID" TIMEOUT "Idle timeout after ${ELAPSED}s"
                                     continue
                                 fi
@@ -1376,9 +1550,11 @@ COMMIT;") || JOB_ID=""
 
     SHORT_INTERVAL=10
     # With no argument, check for job events between short sleeps. An explicit
-    # interval keeps the usual full retry delay unless the window closes.
+    # interval keeps the usual full retry delay unless the window closes. Both
+    # return within about a second of a stop request, because a shell runs its
+    # trap only after the current sleep.
     wait_for_next_check() {
-        local LEFT=${1:-$INTERVAL} STEP PID
+        local LEFT=${1:-$INTERVAL} STEP PID TICK
         while (( LEFT > 0 )); do
             STEP=$LEFT
             if [ "$#" -eq 0 ] && (( STEP > SHORT_INTERVAL )); then
@@ -1388,7 +1564,11 @@ COMMIT;") || JOB_ID=""
                 STEP=$(window_wait_limit "$START" "$END" "$WINDOW_START" "$STEP")
                 (( STEP > 0 )) || return 0
             fi
-            sleep "$STEP"
+            for (( TICK = 0; TICK < STEP; TICK++ )); do
+                [ "$STOP_REQUESTED" -eq 1 ] && return 0
+                sleep 1
+            done
+            [ "$STOP_REQUESTED" -eq 1 ] && return 0
             LEFT=$((LEFT - STEP))
             [ "$#" -eq 0 ] || continue
             [ "$JOB_STARTED" = true ] && return
@@ -1398,6 +1578,13 @@ COMMIT;") || JOB_ID=""
                 esac
             done
         done
+    }
+
+    # pause_main_loop [SECONDS]: wait_for_next_check between two safe points.
+    pause_main_loop() {
+        check_stop_requested
+        wait_for_next_check "$@"
+        check_stop_requested
     }
 
     # Detect legacy RUNNING rows lacking pid_starttime (left over from a
@@ -1421,7 +1608,7 @@ COMMIT;") || JOB_ID=""
         log "[Error] Failed to look up jobs to recover."
     RECOVERED_PIDS=()
     if [ -n "$RECOVER_JOBS" ]; then
-        while IFS='|' read -r JID JPID JSTART JCNAME; do
+        while IFS='|' read -r JID _ JPID JSTART JCNAME; do
             if ! valid_id "$JID"; then
                 log "[Error] Skipping a RUNNING job with an invalid id."
             elif ! valid_job "$JPID" "$JSTART" "$JCNAME"; then
@@ -1456,12 +1643,17 @@ COMMIT;") || JOB_ID=""
 
     # Mirrors the ORPHANED-jobs sweep above: any leftover RUNNING run row from
     # a crashed prior process is closed without touching that cycle's job
-    # rows, so a clean run can be opened on next window entry.
-    run_recover_stale
+    # rows, so a clean run can be opened on next window entry. If any of them
+    # stays open, the main loop retries before it opens a run or starts a job.
+    STALE_RECOVERY_PENDING=0
+    run_recover_stale || STALE_RECOVERY_PENDING=1
 
     CURRENT_RUN_ID=""
+    PENDING_CLOSE_RUN_ID=""   # run waiting for run_close, see defer_run_close
+    PENDING_CLOSE_STATUS=""   # its final status: COMPLETED or PARTIAL
     OUT_OF_RANGE_REPORTED=""  # table named in the last out-of-range error
     while true; do
+        check_stop_requested
         JOB_STARTED=false
 
         # Log Cleanup (Keep last N days)
@@ -1482,7 +1674,9 @@ COMMIT;") || JOB_ID=""
         # 0. Update Heartbeat (Signal liveness)
         "$DB_QUERY" "REPLACE INTO heartbeat (id, last_pulse) VALUES (1, datetime('now', 'localtime'));"
         
+        flush_pending_job_updates
         reap_bg_processes
+        check_stop_requested
 
         # 0. Auto-expire stale RUNNING jobs (no activity for 2x timeout duration)
         STALE_LIMIT=$((${JOB_TIMEOUT_SEC:-36000} * 2))
@@ -1498,14 +1692,18 @@ COMMIT;") || JOB_ID=""
         STALE_JOBS=$("$DB_QUERY" "$SELECT_JOBS WHERE $IS_AUTO_STALE;") ||
             log "[Error] Failed to look up stale jobs."
         if [ -n "$STALE_JOBS" ]; then
-            while IFS='|' read -r JID JPID JSTART JCNAME; do
+            while IFS='|' read -r JID JSTATUS JPID JSTART JCNAME; do
                 if ! valid_id "$JID"; then
                     log "[Error] Skipping a stale job with an invalid id."
                     continue
                 fi
+                # Already expired or finished; only the DB write is missing.
+                if [[ -n "${BG_PENDING_UPDATES[$JID]+x}" ]]; then
+                    continue
+                fi
                 if ! valid_job "$JPID" "$JSTART" "$JCNAME"; then
                     log "[Error] Job id=$JID has an invalid service name, PID or starttime. Expiring it without kill."
-                    "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id=$JID;"
+                    expire_stale_job "$JID" "$JSTATUS"
                     continue
                 fi
                 log "[Warning] Expiring stale job id=$JID ($JCNAME, PID=$JPID).$(job_log_note "$JCNAME" "$JID")"
@@ -1523,10 +1721,7 @@ COMMIT;") || JOB_ID=""
                 elif [ -n "$JPID" ]; then
                     log "[Warning] Skipping kill for $JCNAME: PID=$JPID has no recorded starttime (legacy row)."
                 fi
-                "$DB_QUERY" "UPDATE jobs SET status='TIMEOUT', end_time=datetime('now', 'localtime'), duration=CAST((julianday('now', 'localtime') - julianday(start_time)) * 86400 AS INTEGER), message='Stale auto-expired' WHERE id=$JID;"
-                if [ "${BG_JOB_IDS[$JCNAME]:-}" = "$JID" ]; then
-                    untrack_job "$JCNAME"
-                fi
+                expire_stale_job "$JID" "$JSTATUS"
             done <<< "$STALE_JOBS"
         fi
 
@@ -1536,6 +1731,33 @@ COMMIT;") || JOB_ID=""
         THRESHOLD=${RESOURCE_THRESHOLD:-70}
         INTERVAL=${CHECK_INTERVAL:-300}
         MAX_CONCURRENT=${MAX_CONCURRENT_JOBS:-3}  # 0 starts no new job
+        RETRY_WAIT=$(( INTERVAL < 30 ? INTERVAL : 30 ))  # after a failed DB write
+
+        # Finish earlier runs before looking at the window, so that jobs and
+        # counts of different cycles do not mix. Both need every job result.
+        if [ "$STALE_RECOVERY_PENDING" -eq 1 ] && [ "${#BG_PENDING_UPDATES[@]}" -eq 0 ]; then
+            run_recover_stale && STALE_RECOVERY_PENDING=0
+        fi
+        if [ -n "$PENDING_CLOSE_RUN_ID" ]; then
+            CLOSING_STATUS="$PENDING_CLOSE_STATUS"
+            if try_close_pending_run && [ "$CLOSING_STATUS" = COMPLETED ]; then
+                # As after an immediate close: wait the full interval before
+                # failed services are retried, but not past the window end.
+                WINDOW_START=""
+                read -r CUR_DAY CUR_TIME <<< "$(date '+%F %H:%M')"
+                if check_time_range "$START" "$END" "$CUR_TIME" >/dev/null; then
+                    WINDOW_START=$(current_window_start_dt "$START" "$END" "$CUR_TIME" "$CUR_DAY")
+                fi
+                pause_main_loop "$INTERVAL"
+                continue
+            fi
+        fi
+        if [ "$STALE_RECOVERY_PENDING" -eq 1 ] || [ -n "$PENDING_CLOSE_RUN_ID" ]; then
+            log "[Warning] An earlier run is not closed yet. Not starting jobs. Retrying in ${RETRY_WAIT}s..."
+            WINDOW_START=""
+            pause_main_loop "$RETRY_WAIT"
+            continue
+        fi
 
         # 2. Check Time Range — also tracks run lifecycle transitions.
         read -r CURRENT_DAY CURRENT_TIME <<< "$(date '+%F %H:%M')"
@@ -1548,16 +1770,29 @@ COMMIT;") || JOB_ID=""
             #
             # Read from DB via run_current_id rather than the in-memory
             # $CURRENT_RUN_ID — this path must survive a scheduler restart
-            # mid-night without leaking a stale RUNNING row.
+            # mid-night without leaking a stale RUNNING row. The cached id is
+            # only a substitute when the lookup fails.
             OPEN_RUN=$(run_current_id)
+            RUN_ID_RC=$?
+            if [ "$RUN_ID_RC" -ne 0 ]; then
+                log "[Error] Failed to look up the open run at the end of the window."
+                OPEN_RUN="$CURRENT_RUN_ID"
+            fi
             if [ -n "$OPEN_RUN" ]; then
                 if [ ${#BG_PIDS[@]} -gt 0 ]; then
                     log "Window closed with ${#BG_PIDS[@]} in-flight job(s) in run #$OPEN_RUN — draining."
                     drain_bg_jobs ORPHANED "Window closed"
                 fi
                 log "Window closed with run #$OPEN_RUN still open — marking PARTIAL."
-                run_close "$OPEN_RUN" PARTIAL
+                defer_run_close "$OPEN_RUN" PARTIAL
+                try_close_pending_run
+            elif [ "$RUN_ID_RC" -eq 0 ]; then
                 CURRENT_RUN_ID=""
+            fi
+            if [ "$RUN_ID_RC" -ne 0 ] || [ -n "$PENDING_CLOSE_RUN_ID" ] || [ "${#BG_PENDING_UPDATES[@]}" -gt 0 ]; then
+                log "[Warning] Outside working hours with unrecorded results. Retrying in ${RETRY_WAIT}s..."
+                pause_main_loop "$RETRY_WAIT"
+                continue
             fi
             log "Outside working hours ($START ~ $END). Sleeping..."
         else
@@ -1581,7 +1816,7 @@ FROM service_state;")
             IFS='|' read -r PENDING OPEN_RUNS UNSUCCEEDED INVALID_IDS <<< "$SESSION_STATE"
             if ! valid_id "$PENDING" 0 || ! valid_id "$OPEN_RUNS" 0 || ! valid_id "$UNSUCCEEDED" 0; then
                 log "[Error] Failed to check pending-services state. Retrying in 30s..."
-                wait_for_next_check 30
+                pause_main_loop 30
                 continue
             fi
             if [ -n "$INVALID_IDS" ]; then
@@ -1594,22 +1829,33 @@ FROM service_state;")
                     log "All ${INVALID_IDS:+other }active services completed for this window session (since $WINDOW_START). Waiting for next window..."
                 fi
                 CURRENT_RUN_ID=""
-                wait_for_next_check "$INTERVAL"
+                if [ "${#BG_PENDING_UPDATES[@]}" -gt 0 ]; then
+                    pause_main_loop "$RETRY_WAIT"
+                else
+                    pause_main_loop "$INTERVAL"
+                fi
                 continue
             fi
 
-            # Idempotent: opens a new run only if none is currently RUNNING.
-            CURRENT_RUN_ID=$(run_open_if_none auto)
-            RUN_OPEN_EXIT=$?
-            if [ "$RUN_OPEN_EXIT" -eq 2 ]; then
-                # Only an operator can fix this, so say it once.
-                [ "$OUT_OF_RANGE_REPORTED" = "runs" ] || log_out_of_range runs
-                OUT_OF_RANGE_REPORTED="runs"
-                wait_for_next_check 30
-                continue
-            elif ! valid_id "$CURRENT_RUN_ID"; then
-                log "[Error] Failed to open or recover a run. Retrying in 30s..."
-                wait_for_next_check 30
+            if [ "${#BG_PENDING_UPDATES[@]}" -eq 0 ]; then
+                # Idempotent: opens a new run only if none is currently RUNNING.
+                OPENED_RUN_ID=$(run_open_if_none auto)
+                RUN_OPEN_EXIT=$?
+                if [ "$RUN_OPEN_EXIT" -eq 2 ]; then
+                    # Only an operator can fix this, so say it once.
+                    [ "$OUT_OF_RANGE_REPORTED" = "runs" ] || log_out_of_range runs
+                    OUT_OF_RANGE_REPORTED="runs"
+                    pause_main_loop 30
+                    continue
+                elif [ "$RUN_OPEN_EXIT" -ne 0 ] || ! valid_id "$OPENED_RUN_ID"; then
+                    log "[Error] Failed to open or recover a run. Retrying in 30s..."
+                    pause_main_loop 30
+                    continue
+                fi
+                CURRENT_RUN_ID="$OPENED_RUN_ID"
+            elif [ -z "$CURRENT_RUN_ID" ]; then
+                log "[Warning] ${#BG_PENDING_UPDATES[@]} job result(s) not recorded yet. Not opening a run. Retrying in ${RETRY_WAIT}s..."
+                pause_main_loop "$RETRY_WAIT"
                 continue
             fi
 
@@ -1653,7 +1899,7 @@ FROM service_state;")
             NEXT_SERVICE=$("$DB_QUERY" "$QUERY")
             if [ $? -ne 0 ]; then
                 log "[Error] Database query failed while fetching next service. Retrying in 30s..."
-                wait_for_next_check 30
+                pause_main_loop 30
                 continue
             fi
             
@@ -1669,15 +1915,21 @@ FROM service_state;")
                 # against a not-yet-final job state. If a service FAILED this
                 # run, the per-session gate decides on the next iteration
                 # whether to open a retry run (still pending) or wait for the
-                # next window.
+                # next window. The close is deferred while a job result is
+                # pending or the DB fails; the top of the loop then retries it
+                # with the same status, before anything else can start.
                 if [ -n "$CURRENT_RUN_ID" ]; then
                     if run_can_close_naturally "$CURRENT_RUN_ID"; then
-                        log "Run #$CURRENT_RUN_ID closed COMPLETED (all dispatched services reached a terminal status)."
-                        run_close "$CURRENT_RUN_ID" COMPLETED
-                        CURRENT_RUN_ID=""
-                        # The full interval even if a tracked job ends: the next
-                        # iteration may retry the services that failed.
-                        wait_for_next_check "$INTERVAL"
+                        defer_run_close "$CURRENT_RUN_ID" COMPLETED
+                        if try_close_pending_run; then
+                            # The full interval even if a tracked job ends: the
+                            # next iteration may retry the services that failed.
+                            pause_main_loop "$INTERVAL"
+                        else
+                            log "[Warning] Run #$PENDING_CLOSE_RUN_ID cannot be closed as COMPLETED yet. Retrying in ${RETRY_WAIT}s..."
+                            WINDOW_START=""
+                            pause_main_loop "$RETRY_WAIT"
+                        fi
                         continue
                     else
                         IN_FLIGHT=$("$DB_QUERY" "SELECT COUNT(*) FROM jobs WHERE run_id=$CURRENT_RUN_ID AND status='RUNNING';")
@@ -1686,6 +1938,10 @@ FROM service_state;")
                 fi
             elif ! valid_id "$NEXT_SERVICE_ID" || ! validate_name "$CONTAINER_NAME" 2>/dev/null; then
                 log "[Error] The next service has an invalid name or id. Not starting it."
+            elif [ "${#BG_PENDING_UPDATES[@]}" -gt 0 ]; then
+                log "[Warning] ${#BG_PENDING_UPDATES[@]} job result(s) not recorded yet. '$CONTAINER_NAME' is waiting. Retrying in ${RETRY_WAIT}s..."
+                pause_main_loop "$RETRY_WAIT"
+                continue
             else
                 # 4. Concurrency cap and sequence mode come before the resource
                 #    check, so nothing is measured while no job may start. The
@@ -1738,12 +1994,17 @@ FROM service_state;")
                         # will return EXITED for the dead PID, and reap will
                         # finalise the old job row, clear BG_PIDS. We defer
                         # the new dispatch to the next iteration so the
-                        # reap's DB commit is durable and CURRENT_RUNNING is
-                        # re-sampled cleanly. (Falls through to the natural
+                        # reap's DB commit is durable, or its result is
+                        # pending and blocks the dispatch, and CURRENT_RUNNING
+                        # is re-sampled cleanly. (Falls through to the natural
                         # pause at the bottom of the main loop.)
                         log "[Reap] BG_PID for $CONTAINER_NAME (PID=${BG_PIDS[$CONTAINER_NAME]}) is dead but unreaped; reaping before re-dispatch."
                         reap_bg_processes
+                        check_stop_requested
                     else
+                        # The last safe point before a job starts. The resource
+                        # check above can take several seconds.
+                        check_stop_requested
                         acquire_service_lock "$CONTAINER_NAME"
                         LOCK_EXIT=$?
                         if [ "$LOCK_EXIT" -eq 1 ]; then
@@ -1822,7 +2083,7 @@ COMMIT;") || JOB_ID=""
             fi
         fi
         
-        wait_for_next_check
+        pause_main_loop
         
     done
 fi

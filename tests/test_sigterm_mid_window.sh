@@ -5,12 +5,13 @@
 # Scenario:
 #   Scheduler is running inside its working window and has dispatched one or
 #   more background indexing jobs. Operator sends SIGTERM (e.g. systemctl
-#   stop) or SIGINT (Ctrl+C in interactive shell). The cleanup_and_exit
-#   trap must:
+#   stop) or SIGINT (Ctrl+C in interactive shell). The signal trap only sets
+#   the stop flag, and cleanup_and_exit runs at a safe point to:
 #     1. Kill every tracked background process tree.
 #     2. Mark every still-RUNNING job in the open run as ORPHANED with
 #        message='Scheduler shutdown' and end_time set.
-#     3. Close the open run as ABORTED with ended_at populated.
+#     3. Close the open run as ABORTED with ended_at populated (preserving any
+#        deferred COMPLETED/PARTIAL close status).
 #     4. Exit cleanly with code 0.
 #     5. Leave no live indexing processes behind.
 #     6. On restart with an always-open window, a new run id is opened and

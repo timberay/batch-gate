@@ -16,6 +16,7 @@ TESTS=(
     concurrency_cap
     db_busy_timeout_contention
     db_error_handling
+    db_failure_recovery
     db_init
     db_query_fixes
     db_stress
