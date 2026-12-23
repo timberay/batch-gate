@@ -130,13 +130,23 @@ require_trusted() {
 }
 
 # 3. Environment Loading
+# True only if db_query.sh was told to skip .env. A caller can put a variable in
+# the environment, but cannot make it read-only or not exported.
+skip_env_active() {
+    [[ "${_BATCH_GATE_SKIP_ENV_INTERNAL-}" == "1" ]] &&
+        [[ "${_BATCH_GATE_SKIP_ENV_INTERNAL@a}" == *r* ]] &&
+        [[ "${_BATCH_GATE_SKIP_ENV_INTERNAL@a}" != *x* ]]
+}
+
 # Reads .env as plain KEY=VALUE lines; nothing in it is executed or expanded.
 # A value that the shell would have expanded or split is an error, so an
 # accepted line means exactly what it meant when this file was sourced.
 # Preserves existing environment variables if they are already set
 load_env() {
     local env_file="$PROJECT_ROOT/.env"
-    require_trusted "$PROJECT_ROOT"/bin/{common,monitor,db_query,migrate_db,scheduler}.sh "$env_file" || return 1
+    require_trusted "$PROJECT_ROOT"/bin/{common,monitor,db_query,migrate_db,scheduler}.sh || return 1
+    skip_env_active && return 0
+    require_trusted "$env_file" || return 1
     [ -e "$env_file" ] || return 0
 
     local keys=(
@@ -177,7 +187,7 @@ load_env() {
         fi
     done
 
-    # Child scripts load .env again; say this only once.
+    # Child scripts that load .env again, such as migrate_db.sh, stay quiet.
     if [ -n "$unknown" ] && [ -z "${RAO_UNKNOWN_KEYS_REPORTED:-}" ]; then
         echo "[Warning] Ignoring unknown settings in $env_file:$unknown" >&2
         export RAO_UNKNOWN_KEYS_REPORTED=1
@@ -194,22 +204,33 @@ load_env() {
 
 # 4. Path Normalization
 resolve_paths() {
-    # DB_PATH resolution
-    DB_PATH="${DB_PATH:-$PROJECT_ROOT/data/scheduler.db}"
-    if [[ "$DB_PATH" != /* ]]; then
-        DB_PATH="$PROJECT_ROOT/$DB_PATH"
-    fi
-    export DB_PATH
+    # Without .env there is nothing to guess from: the caller gives both paths.
+    if skip_env_active; then
+        local key
+        for key in DB_PATH LOG_DIR; do
+            if [[ "${!key-}" != /* ]]; then
+                printf '[Error] Refusing to start: %s must be an absolute path when BATCH_GATE_SKIP_ENV=1, not %q.\n' "$key" "${!key-}" >&2
+                return 1
+            fi
+        done
+    else
+        # DB_PATH resolution
+        DB_PATH="${DB_PATH:-$PROJECT_ROOT/data/scheduler.db}"
+        if [[ "$DB_PATH" != /* ]]; then
+            DB_PATH="$PROJECT_ROOT/$DB_PATH"
+        fi
+        export DB_PATH
 
-    # LOG_DIR resolution
-    LOG_DIR="${LOG_DIR:-$PROJECT_ROOT/logs}"
-    if [[ "$LOG_DIR" != /* ]]; then
-        LOG_DIR="$PROJECT_ROOT/$LOG_DIR"
-    fi
-    export LOG_DIR
+        # LOG_DIR resolution
+        LOG_DIR="${LOG_DIR:-$PROJECT_ROOT/logs}"
+        if [[ "$LOG_DIR" != /* ]]; then
+            LOG_DIR="$PROJECT_ROOT/$LOG_DIR"
+        fi
+        export LOG_DIR
 
-    if [[ -n "${JOB_EXECUTABLE:-}" && "$JOB_EXECUTABLE" != /* ]]; then
-        export JOB_EXECUTABLE="$PROJECT_ROOT/$JOB_EXECUTABLE"
+        if [[ -n "${JOB_EXECUTABLE:-}" && "$JOB_EXECUTABLE" != /* ]]; then
+            export JOB_EXECUTABLE="$PROJECT_ROOT/$JOB_EXECUTABLE"
+        fi
     fi
 
     # Includes the files SQLite opens along with the database.
@@ -266,8 +287,8 @@ validate_name() {
 # Check every setting that has a value; an empty one gets its default where it
 # is used. Reports all wrong settings and returns non-zero if there is any.
 # Scripts that use these settings call this before anything else. It does not
-# run on "source": db_query.sh reads .env again for every query, so a bad edit
-# would break a scheduler that is already running.
+# run on "source": db_query.sh does not use them. It skips .env when scheduler.sh
+# calls it, and reads .env again when it is run on its own.
 validate_settings() {
     local key value min max need failed=0
     for key in START_TIME END_TIME DISK_DEVICE NET_INTERFACE MAX_BANDWIDTH \

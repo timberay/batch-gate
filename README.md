@@ -425,8 +425,15 @@ Manual jobs still share `MAX_CONCURRENT_JOBS` with the scheduler. Set
 ### Changing the Rules
 You can change rules in the `.env` file. The helper reads it once, when it starts, so a
 change applies after the next start. New values do not reach a helper that is already
-running, and stopping that helper also ends the jobs it is running. Keep every line a
-plain `KEY=VALUE` even so: a broken line makes the running helper's database calls fail.
+running, and stopping that helper also ends the jobs it is running. A broken line or wrong
+permissions on `.env` do not affect the database calls of a running helper or a running
+`--service` job, but the next start fails until you fix them. Keep every line a plain
+`KEY=VALUE`.
+
+`db_query.sh` reads `.env` when you run it yourself. To skip `.env`, set
+`BATCH_GATE_SKIP_ENV=1` for that call. You must then give `DB_PATH` and `LOG_DIR` as
+absolute paths, and both must still pass the checks in
+[File Permissions](#file-permissions).
 
 Every value is checked at the start. If one is wrong, `scheduler.sh` names it and exits
 with code 1 before it writes anything:
@@ -587,6 +594,7 @@ Run an individual test with any of these commands:
 ./tests/test_path_trust.sh          # Check every script refuses to run, and changes nothing, when another user could modify its files
 ./tests/test_local_keyword_fix.sh   # Check variable scoping (local keyword usage)
 ./tests/test_exec_redirect.sh       # Check stderr is not permanently redirected
+./tests/test_skip_env_isolation.sh  # Check scheduler DB queries skip .env re-parsing and standalone marker rules
 ```
 
 ## Upgrading

@@ -37,6 +37,14 @@ check_common_sh() {
 }
 COMMON_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 check_common_sh "$COMMON_SH" || exit 1
+# BATCH_GATE_SKIP_ENV=1 makes common.sh skip .env. It is passed on as a read-only
+# variable that is not exported, which no caller can create from outside.
+unset -v _BATCH_GATE_SKIP_ENV_INTERNAL 2>/dev/null || true
+if [ "${BATCH_GATE_SKIP_ENV-}" = "1" ]; then
+    _BATCH_GATE_SKIP_ENV_INTERNAL=1
+    export -n _BATCH_GATE_SKIP_ENV_INTERNAL
+    declare -r _BATCH_GATE_SKIP_ENV_INTERNAL
+fi
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
 

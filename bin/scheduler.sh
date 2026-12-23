@@ -72,6 +72,8 @@ check_common_sh() {
 }
 COMMON_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 check_common_sh "$COMMON_SH" || exit 1
+# Only run_db_query may skip .env; do not pass a caller's marker on to jobs.
+unset -v BATCH_GATE_SKIP_ENV _BATCH_GATE_SKIP_ENV_INTERNAL
 # shellcheck source=bin/common.sh
 source "$COMMON_SH" || exit 1
 validate_settings || exit 1
@@ -80,7 +82,12 @@ if [[ "${1-}" == "--service" ]]; then
 fi
 
 source "$PROJECT_ROOT/bin/monitor.sh"
-DB_QUERY="$PROJECT_ROOT/bin/db_query.sh"
+DB_QUERY_BIN="$PROJECT_ROOT/bin/db_query.sh"
+# The settings are loaded already, so a later edit of .env must not break a query.
+run_db_query() {
+    BATCH_GATE_SKIP_ENV=1 "$DB_QUERY_BIN" "$@"
+}
+DB_QUERY=run_db_query
 JOB_TIMEOUT_SEC="${JOB_TIMEOUT_SEC:-36000}"
 export JOB_TIMEOUT_SEC
 JOB_IDLE_TIMEOUT="${JOB_IDLE_TIMEOUT:-0}"

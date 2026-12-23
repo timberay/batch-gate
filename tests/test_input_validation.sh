@@ -169,7 +169,7 @@ for script in scheduler.sh monitor.sh; do
 done
 assert_eq "nothing was created" "no" "$([ -e "$TMPDIR/fresh" ] && echo yes || echo no)"
 
-# A bad line added to .env must not break the queries of a scheduler that is already running.
+# Standalone db_query.sh still reads .env without validating settings it does not use.
 TEST_DB=$(setup_test_db) || exit 1
 export DB_PATH="$TEST_DB"
 echo 'DISK_DEVICE=-x' > "$PROJECT_ROOT/.env"

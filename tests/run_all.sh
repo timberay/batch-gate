@@ -74,6 +74,7 @@ TESTS=(
     signal_isolation
     sigterm_cleanup
     sigterm_mid_window
+    skip_env_isolation
     smoke_e2e
     status_job_logs
     status_last_check
